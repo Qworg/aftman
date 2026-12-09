@@ -609,7 +609,12 @@ else Stop
 ```
 
 A non-steerable backend therefore degrades to stop/retry automatically, with the same thresholds.
-This is why `supports_steering` must be honest (see [04-workers.md §2](04-workers.md)).
+This is why `supports_steering` must be honest (see [04-workers.md §2](04-workers.md)). The
+`Stop` carries the reason the `Steer` would have delivered; after it, `retry-stopped` proposes
+`Retry`, and under `--resume-on-retry` the runtime resumes the stopped worker's session with that
+reason as guidance ([04-workers.md §2.1](04-workers.md)) — policy decides the same thing either
+way. This applies to the built-in rules above; a declarative `propose = "steer"` rule on a
+non-steerable backend is suppressed with `CapabilityUnavailable`, not turned into a `Stop`.
 
 **This decision is pure, and that requires the inputs to be in `PolicyInput`.** `within_grace`
 depends on the current time and on `worker.last_steered_at`; `steer_count` lives on the worker

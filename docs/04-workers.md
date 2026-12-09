@@ -70,6 +70,21 @@ The distinction that matters is whether the agent can accept mid-turn input.
   and degrades to `stop`/`retry`. This is not a limitation to be papered over: an honest `False`
   is better than a `Steer` that silently does nothing.
 
+  Concretely, as built: the built-in rules that would steer (`core.worker-health:stuck` /
+  `:off-track`, `repository.instructions:drift`) propose `Stop` with the same reason instead
+  (`docs/05-responsibilities.md` §6.5); the run parks in `Stopped`; the next cycle
+  `core.completion:retry-stopped` proposes `Retry` ("retrying the stopped worker"). With
+  `--resume-on-retry` and a backend that can resume (`claude`, `agy`), that retry continues the
+  stopped worker's session and its new turn carries the `Stop`'s reason as guidance (§2.1) —
+  the "stop, then resume with guidance" of §5. Without it, the retry is a fresh worker with the
+  code mission. **No policy change was needed for this**: the decision (stop, then retry) is
+  policy's as before, and the runtime only carries out the `Retry` it selected. The one policy
+  edit is the wording of `retry-stopped`'s reason, which said "with a fresh agent" and is no
+  longer always true. A *declarative* rule with `propose = "steer"` is different: on a
+  non-steerable backend it is suppressed (`CapabilityUnavailable`, recorded in
+  `DIRECTIVE_SELECTED`), not turned into a `Stop` — policy will not stop a worker a rule author
+  only asked to steer.
+
 `aftman doctor` prints the matrix above for the configured backend so the operator knows what
 supervision they actually have.
 
@@ -109,6 +124,8 @@ verbatim like every mission:
 The supervisor ended your previous turn in this session and is continuing it with this one.
 
 Why: <the Retry's reason, one line, at most 500 characters>
+Guidance: the supervisor stopped your previous turn because: <the Stop's reason>. Take that
+into account in this one.
 
 The job has not changed; it is repeated below. Before you continue, look at the repository at
 <path> as it is now: do not assume that what your previous turn changed or ran is still in
@@ -122,7 +139,11 @@ You are being supervised. Report progress through normal tool use and output.
 Do not claim a test passed unless you ran it in this turn.
 ```
 
-The reason is policy's own text (a rule's), never worker output. The contract says *turn*, not
+The `Guidance` line is there only when the cycle before the retry selected a `Stop`
+(`runtime::resume_mission`'s `stopped_because`, read from the previous selected directive):
+for a non-steerable backend that `Stop` is what a `Steer` became (§2), and its reason is the
+message the steer would have delivered. Both reasons are policy's own text (a rule's), never
+worker output, and each is flattened to one line and held to 500 characters. The contract says *turn*, not
 *session*: in a resumed session, an earlier turn's test run is in the agent's history and is not
 evidence about the tree now. A retry that starts fresh is sent the code mission (§3.3), as before.
 
@@ -361,6 +382,8 @@ rather than blocking. See §8.1 for the full posture mapping.
   which is the part that matters to supervision; the conversation itself stays in agy's history.
 - No mid-turn input channel: `supports_steering = false`. A `Steer` degrades to
   stop-then-resume-with-guidance only if `--resume-on-retry` is enabled; otherwise stop/retry.
+  As built for `claude` and `agy` alike: policy's `Stop`, then its `Retry`, and the resumed turn
+  carries the `Stop`'s reason (§2, §2.1).
 
 **The backend session id** (`agy`'s `conversation_id`, `claude`'s `session_id`; `pi` runs
 `--no-session` and has none) is kept for a later `--resume-on-retry`, which hands it back to the

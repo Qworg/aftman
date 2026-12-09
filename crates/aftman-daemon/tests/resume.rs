@@ -375,6 +375,46 @@ async fn a_resumed_worker_is_sent_a_new_turn_not_the_mission_again() -> TestResu
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_steer_the_backend_could_not_take_reaches_the_resumed_worker_as_guidance() -> TestResult {
+    // `docs/04-workers.md` §5: for a backend with no live input channel, a `Steer` degrades
+    // to stop-then-resume-with-guidance when `--resume-on-retry` is on. Policy turned the
+    // worker-health warning into a `Stop` (the backend cannot be steered); the resumed turn
+    // carries that `Stop`'s reason, which is what the steer would have said.
+    let run = retried(WorkerKind::Claude, true, true, Some(SESSION)).await?;
+    let stop_reason = run
+        .sink
+        .of_kind(EventKind::DirectiveSelected)
+        .iter()
+        .find(|event| event.payload["directive"] == "Stop")
+        .and_then(|event| event.payload["reason"].as_str().map(str::to_owned))
+        .ok_or("policy stopped the worker")?;
+    assert_eq!(stop_reason, "active worker appears stuck");
+    let resumed = &run.worker.started()[1].mission;
+    assert!(
+        resumed.contains(&format!(
+            "Guidance: the supervisor stopped your previous turn because: {stop_reason}."
+        )),
+        "{resumed}"
+    );
+    assert!(
+        resumed.contains("Why: retrying the stopped worker"),
+        "{resumed}"
+    );
+    // No policy decision was made about delivery: no steer was attempted.
+    assert!(run.sink.of_kind(EventKind::WorkerSteered).is_empty());
+
+    // Off: stop, then a fresh retry with the code mission, as before.
+    let run = retried(WorkerKind::Claude, true, false, Some(SESSION)).await?;
+    let fresh = &run.worker.started()[1].mission;
+    assert!(!fresh.contains("Guidance"), "{fresh}");
+    assert!(
+        fresh.contains("You are working in the repository"),
+        "{fresh}"
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_session_id_never_reaches_a_model_or_the_event_log() -> TestResult {
     let run = retried(WorkerKind::Claude, true, true, Some(SESSION)).await?;
     // It did travel where it belongs: to the second worker's argv.

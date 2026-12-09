@@ -1342,6 +1342,14 @@ impl FactoryRuntime {
             }
 
             let workers_before = state.counters.workers_run;
+            // The reason policy stopped the worker last cycle, if it did: a `Retry` that
+            // resumes that worker's session carries it as guidance, which is how a `Steer` a
+            // non-steerable backend could not take reaches the agent (`docs/04-workers.md`
+            // §2.1). Policy's text, never worker output.
+            let stopped_because = match &ls.last_directive {
+                Some(Directive::Stop { reason }) => Some(reason.clone()),
+                _ => None,
+            };
             ls.worker = self
                 .apply(
                     state,
@@ -1350,6 +1358,7 @@ impl FactoryRuntime {
                     ls.worker.take(),
                     &cycle.observation,
                     &escalated,
+                    stopped_because.as_deref(),
                 )
                 .await?;
             // A worker started: what every command provider measured was the tree before it,
@@ -2997,6 +3006,7 @@ impl FactoryRuntime {
     }
 
     /// Apply one directive, returning the (possibly new) worker handle.
+    #[allow(clippy::too_many_arguments)]
     async fn apply(
         &self,
         state: &mut RunState,
@@ -3005,6 +3015,7 @@ impl FactoryRuntime {
         worker: Option<WorkerHandle>,
         observation: &Observation,
         escalated: &EscalatedChecks,
+        stopped_because: Option<&str>,
     ) -> Result<Option<WorkerHandle>, RuntimeError> {
         match directive {
             Directive::Continue => Ok(worker),
@@ -3050,7 +3061,7 @@ impl FactoryRuntime {
                     },
                 };
                 let mission = if start.session.is_some() {
-                    resume_mission(job, &reason)
+                    resume_mission(job, &reason, stopped_because)
                 } else {
                     code_mission(job, observation)
                 };
@@ -4003,12 +4014,25 @@ fn resume_reason(text: &str) -> String {
 /// why (policy's reason for the retry), re-anchors on the job verbatim, and tells the agent
 /// to look at the tree as it is now rather than as its own history says. Assembled
 /// deterministically and stored verbatim, like every mission (`docs/04-workers.md` §2.1).
+///
+/// `stopped_because` is the reason of the `Stop` policy selected the cycle before, when it
+/// did. For a backend with no live input channel that `Stop` is what a `Steer` became
+/// (`docs/05-responsibilities.md` §6.5), and its reason is what the steer would have said:
+/// carried here as guidance, it is the "stop, then resume with guidance" doc 04 §5
+/// promises.
 #[must_use]
-pub fn resume_mission(job: &Job, retry_reason: &str) -> String {
+pub fn resume_mission(job: &Job, retry_reason: &str, stopped_because: Option<&str>) -> String {
+    let guidance = stopped_because.map_or_else(String::new, |why| {
+        format!(
+            "Guidance: the supervisor stopped your previous turn because: {}. Take that into \
+             account in this one.\n",
+            resume_reason(why)
+        )
+    });
     format!(
         "The supervisor ended your previous turn in this session and is continuing it with \
          this one.\n\n\
-         Why: {}\n\n\
+         Why: {}\n{guidance}\n\
          The job has not changed; it is repeated below. Before you continue, look at the \
          repository at {} as it is now: do not assume that what your previous turn changed or \
          ran is still in place, and do not repeat an approach that has not worked.\n\n\
@@ -4262,7 +4286,8 @@ mod tests {
 
     #[test]
     fn the_resumed_mission_is_a_new_turn_anchored_on_the_job() {
-        let mission = resume_mission(&job(), "active worker appears stuck");
+        let mission = resume_mission(&job(), "active worker appears stuck", None);
+        assert!(!mission.contains("Guidance"), "{mission}");
         assert!(mission.contains("ended your previous turn"), "{mission}");
         assert!(
             mission.contains("Why: active worker appears stuck"),
@@ -4287,7 +4312,7 @@ mod tests {
     #[test]
     fn the_resumed_mission_bounds_the_reason() {
         let long = format!("line one\nline two {}", "x".repeat(RESUME_REASON_CHARS * 2));
-        let mission = resume_mission(&job(), &long);
+        let mission = resume_mission(&job(), &long, Some(&long));
         let why = mission
             .lines()
             .find(|line| line.starts_with("Why: "))
@@ -4295,6 +4320,34 @@ mod tests {
         assert!(why.contains("line one line two"), "flattened: {why}");
         assert_eq!(why.chars().count(), "Why: ".len() + RESUME_REASON_CHARS);
         assert!(why.ends_with('…'));
+        let guidance = mission
+            .lines()
+            .find(|line| line.starts_with("Guidance: "))
+            .unwrap_or_default();
+        assert!(
+            guidance.chars().count() < RESUME_REASON_CHARS + 120,
+            "bounded: {guidance}"
+        );
+    }
+
+    #[test]
+    fn a_stop_reason_is_carried_as_guidance() {
+        let mission = resume_mission(
+            &job(),
+            "retrying the stopped worker",
+            Some("work appears inconsistent with repository instructions"),
+        );
+        assert!(
+            mission.contains(
+                "Guidance: the supervisor stopped your previous turn because: work appears \
+                 inconsistent with repository instructions."
+            ),
+            "{mission}"
+        );
+        assert!(
+            mission.contains("Why: retrying the stopped worker"),
+            "{mission}"
+        );
     }
 
     #[test]

@@ -440,14 +440,14 @@ impl StreamDecoder {
                         .get("finished_reason")
                         .and_then(Value::as_str)
                         .filter(|r| !r.trim().is_empty() && *r != "error");
+                    // A failure with no reason still has one: without it the probe read an
+                    // `ERROR` that said nothing as a working turn.
                     let reason = match (finished, error) {
-                        (Some(finished), Some(error)) => Some(format!("{finished}: {error}")),
-                        (Some(only), None) | (None, Some(only)) => Some(only.to_owned()),
-                        (None, None) => None,
+                        (Some(finished), Some(error)) => format!("{finished}: {error}"),
+                        (Some(only), None) | (None, Some(only)) => only.to_owned(),
+                        (None, None) => "agy reported status ERROR without a reason".to_owned(),
                     };
-                    if let Some(reason) = reason {
-                        self.note_terminal_error(&reason, emit);
-                    }
+                    self.note_terminal_error(&reason, emit);
                 }
                 if let Some(response) = result.get("response").and_then(Value::as_str) {
                     // The result repeats the final response; only use it if no deltas
@@ -1293,6 +1293,26 @@ mod tests {
             "{lines:?}"
         );
         assert_readable(&lines);
+    }
+
+    #[test]
+    fn an_agy_error_without_a_reason_still_has_one() {
+        // The recorded unknown-model result with its reason emptied: status ERROR, nothing
+        // said. A failure with no reason must not read as no failure — to the probe, that was
+        // "working".
+        for finished in ["", "error"] {
+            let mut event: serde_json::Value =
+                serde_json::from_str(AGY_BAD_MODEL.trim()).unwrap_or_default();
+            event["result"]["error"] = serde_json::json!("");
+            event["result"]["finished_reason"] = serde_json::json!(finished);
+            let (_, activity) = decode_all(WorkerKind::Agy, &format!("{event}\n"));
+            assert_eq!(activity.terminal_status.as_deref(), Some("ERROR"));
+            assert_eq!(
+                activity.terminal_error.as_deref(),
+                Some("agy reported status ERROR without a reason"),
+                "{finished:?}"
+            );
+        }
     }
 
     #[test]

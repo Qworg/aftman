@@ -114,7 +114,9 @@ pi --print --mode json --no-session -- <mission>
   structured backend: `claude`'s `result.result` when `is_error` (and the text of the synthetic
   assistant message carrying an API error, which is the harness speaking and is *not* taken as
   prose); `agy`'s `result.error` when `result.status` is `ERROR`, behind its `finished_reason`
-  (`print_timeout: …`) unless that says only `error`; and `pi`'s `errorMessage` on an assistant
+  (`print_timeout: …`) unless that says only `error` — and, when agy gave neither, the fixed
+  reason `agy reported status ERROR without a reason`, so a reasonless failure is not read as
+  none; and `pi`'s `errorMessage` on an assistant
   message that stopped with `stopReason: "error"` (seen live as a provider's 429; no recording, so
   its test derives the line from a recorded `message_end`), or its reason for refusing the
   mission's `prompt` in RPC mode (§3.2). A later `pi` assistant message that stopped otherwise,

@@ -1,0 +1,9 @@
+[   8] ensemble enabled=false margin=0.15000000596046448 unresolved=0
+[  10] selected StartWorker (1 invariants)
+[  18] ensemble enabled=false margin=0.15000000596046448 unresolved=0
+[  20] selected StartWorker (0 invariants)
+[  28] ensemble enabled=false margin=0.15000000596046448 unresolved=0
+[  30] selected StartWorker (1 invariants)
+[  38] ensemble enabled=false margin=0.15000000596046448 unresolved=0
+[  40] selected Escalate (2 invariants)
+        suppressed core.completion:work-remains       invariant:WorkerLimit

@@ -38,6 +38,9 @@ Versions verified on 2026-10-20 by `aftman doctor --probe-workers` and a supervi
 on 2026-12-08 (`crates/aftman-workers/tests/fixtures/README.md`): a failed run per backend, a
 resumed session for `agy` and `claude`, and a `pi --mode rpc` session with a steer. `pi --mode rpc`
 is still verified per machine by the probe before `--steer` may use it (§12).
+A third live validation on 2026-12-08 (`docs/live/2026-12-08/`) parsed pi 1.8.0, agy 1.5.27 and
+claude 2.1.340, verified `pi --mode rpc`, and finished supervised runs of `pi --steer` and `agy`;
+`claude` under `sandboxed` cannot run shell commands, so it cannot run a job's tests (§8.1).
 `aftman doctor` re-checks every flag these backends pass against the installed CLI's `--help`,
 deriving the list from the argv the backend builds — for a coding worker and for a verifier, so
 a flag only one of them passes is checked too (`backends::preflight_flags`) — so drift shows up

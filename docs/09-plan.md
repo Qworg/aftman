@@ -704,6 +704,18 @@ the risk register had only assumed. `doctor --probe-workers` parsed a stream fro
 supervised run of `pi` created the file it was asked to create, and the supervisor ran a verifier
 and escalated when the working tree still did not match "change nothing else".
 
+**A third live validation (2026-12-08) finished runs for the first time** — after the backend
+work on branch `m8-backend-unlock` (live recordings, decoder fixes, the pi RPC follow-ups, `agy
+--print-timeout`, `--resume-on-retry`). Jev answered in 218 ms (`jev-1.14.0`); pi 1.8.0, agy 1.5.27
+and claude 2.1.340 parsed, and the `pi rpc` turn verified, unlocking `--steer`. On a job with a
+test suite, `pi --steer` finished with one worker and `agy` finished after a confirming second
+worker. Two findings are about policy and posture rather than backends, and are open decisions
+([live/2026-12-08/NOTES.md](live/2026-12-08/NOTES.md)): `claude` under `sandboxed` is denied every
+shell command, so it cannot run the tests it is asked to run and the run escalates at the worker
+limit; and a job in a repository with no tests cannot finish under the ported thresholds, because
+`Finish` requires `tests_sufficient` and an in-band `needs_verification` proposes no verifier, so
+`work-remains` restarts workers until a person is asked.
+
 **A second live validation (2026-10-20) found a fourth fault, in the decoder.** All three
 CLIs parsed (pi 1.3.0, agy 1.4.2, claude 2.1.299), Jev answered in 260 ms, and a supervised run
 created the file it was asked to create. But the worker's prose was recorded **one word per

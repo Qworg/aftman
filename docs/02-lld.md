@@ -1080,6 +1080,11 @@ follow such a run polls `run.events`. It is always true for an all-runs stream. 
 also returns **`state_dir`** (the directory the daemon serves, so a client can notice its own
 `--data-dir` differs), **`started_at`** (RFC 3339, from the injected clock) and **`info`** (free-form
 strings from the composition root, at most 32 entries, keys at most 64 bytes, values at most 256).
+The other direction matters too: `run.start`'s params are `deny_unknown_fields`, so a client sends
+a `run.start` key added after the M3 protocol **only when it is used** (`skip_serializing_if`):
+`resume_on_retry` only when true, `env` only when non-empty. A plain `aftman run` from an upgraded
+client therefore still starts a run on a daemon that was started before the upgrade; a run that
+uses a newer option is refused by that daemon, naming the key, rather than run without it.
 **`env` is the run's forwarded environment**, and it is bounded like every other field (hard
 rule 5): at most `MAX_ENV_ENTRIES` (64) entries, `MAX_ENV_NAME_BYTES` (256) per name,
 `MAX_ENV_VALUE_BYTES` (8 KiB) per value, and `MAX_ENV_TOTAL_BYTES` (32 KiB) overall. A name must

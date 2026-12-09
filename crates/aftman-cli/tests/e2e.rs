@@ -958,12 +958,34 @@ fn doctor_notes_a_provider_no_check_can_be_shown() {
     );
 }
 
+/// The lines `aftman doctor` prints under the section headed `name`.
+fn doctor_section<'a>(stdout: &'a str, name: &str) -> Vec<&'a str> {
+    stdout
+        .split(&format!("\n{name}\n"))
+        .nth(1)
+        .map(|rest| {
+            rest.lines()
+                .take_while(|line| line.starts_with("  "))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[test]
 fn doctor_shows_the_resume_on_retry_setting() {
     // `docs/04-workers.md` §2.1: off unless `[workers] resume_on_retry` or the run flag.
+    // The sandbox's doctor says NOT READY anyway (no provider), so each case is read from
+    // the `retries` section itself.
     let sb = Sandbox::new();
     let off = sb.run(&["doctor"]);
-    assert!(off.stdout.contains("resume on retry off"), "{}", off.stdout);
+    let section = doctor_section(&off.stdout, "retries");
+    assert!(
+        section
+            .first()
+            .is_some_and(|l| l.contains("resume on retry off")),
+        "{}",
+        off.stdout
+    );
     let config = sb.dir.path().join("xdgconfig/aftman");
     std::fs::create_dir_all(&config).expect("config dir");
     std::fs::write(
@@ -972,16 +994,41 @@ fn doctor_shows_the_resume_on_retry_setting() {
     )
     .expect("config");
     let on = sb.run(&["doctor"]);
-    assert!(on.stdout.contains("resume on retry on"), "{}", on.stdout);
-    // A misspelt key is a problem, not a setting silently not applied.
+    let section = doctor_section(&on.stdout, "retries");
+    assert!(
+        section
+            .first()
+            .is_some_and(|l| l.contains("resume on retry on")),
+        "{}",
+        on.stdout
+    );
+    assert!(
+        !section.iter().any(|l| l.contains("INVALID")),
+        "{}",
+        on.stdout
+    );
+    // A misspelt key is a problem, not a setting silently not applied: the section says
+    // INVALID and names the key, where the valid file printed the setting.
     std::fs::write(
         config.join("config.toml"),
         "[workers]\nresume_on_retyr = true\n",
     )
     .expect("config");
     let typo = sb.run(&["doctor"]);
-    assert!(typo.stdout.contains("resume_on_retyr"), "{}", typo.stdout);
-    assert!(typo.stdout.contains("NOT READY"), "{}", typo.stdout);
+    let section = doctor_section(&typo.stdout, "retries");
+    assert_eq!(section.len(), 1, "{}", typo.stdout);
+    assert!(
+        section[0].starts_with("  INVALID     ")
+            && section[0].contains("[workers]: ")
+            && section[0].contains("resume_on_retyr"),
+        "{}",
+        typo.stdout
+    );
+    assert!(
+        !typo.stdout.contains("resume on retry off"),
+        "not reported as the default: {}",
+        typo.stdout
+    );
 }
 
 #[test]
@@ -998,13 +1045,12 @@ fn doctor_names_a_config_file_that_is_not_toml_once() {
         doctor.stdout
     );
     assert!(!doctor.stdout.contains("[workers]: "), "{}", doctor.stdout);
-    let retries = doctor
-        .stdout
-        .split("\nretries\n")
-        .nth(1)
-        .and_then(|rest| rest.lines().next())
-        .unwrap_or_default();
-    assert!(retries.contains("not read"), "{}", doctor.stdout);
+    let retries = doctor_section(&doctor.stdout, "retries");
+    assert!(
+        retries.first().is_some_and(|l| l.contains("not read")),
+        "{}",
+        doctor.stdout
+    );
 }
 
 #[test]

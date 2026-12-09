@@ -73,6 +73,72 @@ The distinction that matters is whether the agent can accept mid-turn input.
 `aftman doctor` prints the matrix above for the configured backend so the operator knows what
 supervision they actually have.
 
+### 2.1 Resuming on a retry (`--resume-on-retry`)
+
+`claude` and `agy` keep a session that a later run of the CLI can continue (§4, §5). With
+`--resume-on-retry` (or `[workers] resume_on_retry = true`; **off by default**, because a retry
+with the whole earlier context tends to repeat the same mistake), the coding worker a `Retry`
+starts continues the session of the worker it replaces.
+
+**Policy is unchanged.** Whether there is a retry is policy's decision, as before; the setting is
+read only by the runtime, when it executes the `Retry` policy selected, and it changes *how* the
+new worker starts, never whether one does (`runtime::retry_session`, a pure function).
+
+**Which session.** The one of the worker the retry replaces — the run's most recent worker, after
+a superseded one has been stopped and reaped — and only if all of these hold, checked in this
+order, each failure recorded as the reason (`FreshStart`):
+
+| Reason a retry starts fresh | When |
+| --- | --- |
+| `disabled` | `--resume-on-retry` is off |
+| `backend_cannot_resume` | the backend keeps no session aftman can continue (`Worker::can_resume` is false: `pi`, which runs `--no-session`; `generic`; the simulation) |
+| `no_previous_worker` | nothing ran before the retry |
+| `previous_was_verifier` | the worker it replaces was a verifier. A verifier's session is never continued — it is not the coding session — and the coding session before it is not reached for either: that turn ended before the tree was judged |
+| `different_backend` | the worker it replaces ran on another backend |
+| `no_session_id` | that worker reported no session id `activity::is_valid_session_id` accepts (§5) |
+
+Sessions are never continued across runs: the candidates are one run's workers.
+
+**What the resumed worker is sent.** Not the code mission again: the session already holds the
+job and everything the previous turn did, and restating the task as if new invites the agent to
+start over as it did before. The mission is a new turn (`runtime::resume_mission`), stored
+verbatim like every mission:
+
+```text
+The supervisor ended your previous turn in this session and is continuing it with this one.
+
+Why: <the Retry's reason, one line, at most 500 characters>
+
+The job has not changed; it is repeated below. Before you continue, look at the repository at
+<path> as it is now: do not assume that what your previous turn changed or ran is still in
+place, and do not repeat an approach that has not worked.
+
+## Job
+<the job, verbatim>
+
+## Worker contract
+You are being supervised. Report progress through normal tool use and output.
+Do not claim a test passed unless you ran it in this turn.
+```
+
+The reason is policy's own text (a rule's), never worker output. The contract says *turn*, not
+*session*: in a resumed session, an earlier turn's test run is in the agent's history and is not
+evidence about the tree now. A retry that starts fresh is sent the code mission (§3.3), as before.
+
+**How it is recorded.** `WorkerRecord::resume` and the `WorkerStarted` event's `resume` field carry
+a `RetryContinuity` for every coding worker a `Retry` starts — `resumed` with the worker it
+continued (`from`), or `fresh` with the reason — and are absent for every other worker. The
+backend's **session id is not recorded with it**: it is an argument for the CLI, not evidence. It
+lives only on the earlier worker's `activity` (never projected into anything a model sees, §5),
+reaches the new worker as `WorkerCtx::resume`, and is checked again by the argv builder before it
+becomes an argument (`backends::resume_id`), which also refuses one for a verifier.
+
+**Not verified live:** the recordings resume a session that ended normally. A worker policy
+stopped was interrupted mid-turn (`SIGINT`, then the group killed after the grace); whether each
+CLI resumes such a session cleanly is not recorded. If it does not, the resumed worker fails like
+any other, and a later retry of it starts fresh unless that failed worker reported a session id
+of its own.
+
 ## 3. `pi`
 
 Two modes, chosen automatically by whether steering is enabled for the run.
@@ -252,7 +318,7 @@ kernel truncate it or the launch fail opaquely.
   `session-resumed.jsonl`): the id is `conversation_id`, on the `init` event and on `result`, and
   the resumed run reports the same one with `num_turns` 2. The decoder keeps it as
   `StreamActivity::backend_session_id` (an empty `conversation_id`, which an unknown-model failure
-  reports, is no id). `--resume-on-retry` itself is not built yet.
+  reports, is no id). A resumed worker runs `--conversation <id>` (§2.1).
 - `--input-format stream-json` accepts NDJSON turns on stdin. It allows *follow-up* turns but does
   not deliver input mid-turn, so `supports_steering = false`.
 
@@ -282,7 +348,8 @@ rather than blocking. See §8.1 for the full posture mapping.
   continuity. `--bg/--background` starts a detached session and returns an id that can be resumed
   later. Recorded on claude 2.1.340 (`claude/session-first.jsonl`, `session-resumed.jsonl`): the
   id is `session_id` on `system/init` and on `result`, and `--resume` with it continued the
-  session under the same id. The decoder keeps it as `StreamActivity::backend_session_id`.
+  session under the same id. The decoder keeps it as `StreamActivity::backend_session_id`. A
+  resumed worker runs `--resume <id>` before the `--` that the mission still follows (§2.1).
 - `--no-session-persistence` is passed to every **verifier** worker (`backends::Turn::verifier`,
   set from `WorkerCtx::task`), so a verifier's session is never written to disk: it is not the
   coding session, nothing may resume it, and it must not pollute the operator's session list. The
@@ -295,8 +362,8 @@ rather than blocking. See §8.1 for the full posture mapping.
   stop-then-resume-with-guidance only if `--resume-on-retry` is enabled; otherwise stop/retry.
 
 **The backend session id** (`agy`'s `conversation_id`, `claude`'s `session_id`; `pi` runs
-`--no-session` and has none) is kept for a later `--resume-on-retry`, which will hand it back to the
-CLI as an argument. So it is kept only if it is 1–128 characters of `[A-Za-z0-9_-]` not starting with
+`--no-session` and has none) is kept for a later `--resume-on-retry`, which hands it back to the
+CLI as an argument (§2.1). So it is kept only if it is 1–128 characters of `[A-Za-z0-9_-]` not starting with
 `-` (`activity::is_valid_session_id`); anything else is dropped, and never replaces an id already
 held. It is persisted on `WorkerRecord::activity` but is supervisor bookkeeping, not evidence: it is
 **not** projected into `worker_activity` or the content digest, so no model sees it.

@@ -1172,6 +1172,14 @@ fn web_section() {
     outln!("web").ok();
     let config = match aftman_web::WebConfig::load(config_home.as_deref(), &env) {
         Ok(config) => config,
+        // Already named, once, under `ensemble`: the file's error, not this table's.
+        Err(aftman_web::WebConfigError::Syntax { .. }) => {
+            outln!(
+                "  not read    the config file could not be parsed (the error is under ensemble)"
+            )
+            .ok();
+            return;
+        }
         Err(error) => {
             outln!("  configuration refused: {error}").ok();
             return;

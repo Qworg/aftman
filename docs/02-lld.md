@@ -1395,7 +1395,9 @@ silently ignored. `aftman doctor` prints `[workers] resume_on_retry` under `retr
 `config.toml` that is not TOML at all is one error about the file, with its line
 (`FactoryError::Syntax`), from whichever run-factory reader meets it first, never an error in a
 table that reader wanted; `doctor` shows it once, under `ensemble`, and says `not read` under
-`retries`.
+`retries` and under `web`. The web reader tells the two apart as well (`WebConfigError::Syntax`
+for a file that is not TOML, `Parse` for a TOML file whose `[web]` it refuses), so `aftman serve`
+says which.
 
 ## 13. Logging and observability
 

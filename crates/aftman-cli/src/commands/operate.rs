@@ -772,8 +772,9 @@ async fn probe_workers_live(problems: &mut bool) -> Result<(), CliError> {
     Ok(())
 }
 
-/// How long an RPC session may take to exit once its input has closed.
-const RPC_CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
+/// How long an RPC session may take to exit once its input has closed: exactly what a run
+/// allows it. A longer wait here would verify a pi that every run then kills.
+const RPC_CLOSE_GRACE: std::time::Duration = aftman_workers::subprocess::DEFAULT_CLOSE_GRACE;
 
 /// What one `pi --mode rpc` turn did.
 #[derive(Debug, Default)]
@@ -1064,10 +1065,9 @@ async fn probe_pi_rpc(data_dir: &Path, problems: &mut bool) -> Result<(), CliErr
 fn did_not_exit_reason(locked: &str) -> String {
     format!(
         "settled, but still running {}s after its input closed: pi's orderly shutdown did not \
-         work, and every run would have its process group ended {}s after the agent settled \
-         instead of exiting; {locked}",
-        RPC_CLOSE_GRACE.as_secs(),
-        aftman_workers::subprocess::DEFAULT_CLOSE_GRACE.as_secs()
+         work, and every run would have its process group ended at that point instead of \
+         exiting; {locked}",
+        RPC_CLOSE_GRACE.as_secs()
     )
 }
 
@@ -1172,6 +1172,14 @@ fn web_section() {
     outln!("web").ok();
     let config = match aftman_web::WebConfig::load(config_home.as_deref(), &env) {
         Ok(config) => config,
+        // Already named, once, under `ensemble`: the file's error, not this table's.
+        Err(aftman_web::WebConfigError::Syntax { .. }) => {
+            outln!(
+                "  not read    the config file could not be parsed (the error is under ensemble)"
+            )
+            .ok();
+            return;
+        }
         Err(error) => {
             outln!("  configuration refused: {error}").ok();
             return;
@@ -1303,6 +1311,20 @@ mod tests {
             "{reason}"
         );
         assert!(reason.ends_with("--steer stays locked"), "{reason}");
+    }
+
+    #[test]
+    fn the_probe_allows_a_session_no_longer_to_exit_than_a_run_does() {
+        // Final review F3. The probe waited 15 s for the exit after the input closed, a run
+        // 10 s, so a pi that exited 12 s after the close was verified by the probe and then
+        // killed by every run. One value, the run's.
+        let run = aftman_workers::subprocess::DEFAULT_CLOSE_GRACE;
+        assert_eq!(super::RPC_CLOSE_GRACE, run);
+        let reason = super::did_not_exit_reason("--steer stays locked");
+        assert!(
+            reason.contains(&format!("still running {}s after", run.as_secs())),
+            "{reason}"
+        );
     }
 
     #[tokio::test]

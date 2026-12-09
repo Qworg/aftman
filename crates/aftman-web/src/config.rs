@@ -473,10 +473,21 @@ fn is_safe_token_char(character: char) -> bool {
 
 fn read_file(path: &Path) -> Result<RawFile, WebConfigError> {
     match std::fs::read_to_string(path) {
-        Ok(source) => parse(&source).map_err(|source| WebConfigError::Parse {
-            path: path.to_path_buf(),
-            source,
-        }),
+        Ok(text) => {
+            // Not TOML at all is the file's error, not `[web]`'s: kept apart so that `doctor`,
+            // which already names it under `ensemble`, can say so once
+            // (`docs/02-lld.md` §12).
+            if let Err(source) = toml::from_str::<toml::Table>(&text) {
+                return Err(WebConfigError::Syntax {
+                    path: path.to_path_buf(),
+                    source: Box::new(source),
+                });
+            }
+            parse(&text).map_err(|source| WebConfigError::Parse {
+                path: path.to_path_buf(),
+                source,
+            })
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(RawFile::default()),
         Err(source) => Err(WebConfigError::Read {
             path: path.to_path_buf(),
@@ -556,6 +567,17 @@ pub enum WebConfigError {
         #[source]
         source: io::Error,
     },
+    /// The file is not TOML at all.
+    #[error("{path}: not valid TOML: {source}")]
+    Syntax {
+        path: PathBuf,
+        // Boxed: one more inline `toml::de::Error` makes every `Result` carrying this type
+        // too large to return by value (`clippy::result_large_err`).
+        #[source]
+        source: Box<toml::de::Error>,
+    },
+    /// The file is TOML, but not a shape this reader accepts (an unknown key or table, a
+    /// value of the wrong type).
     #[error("cannot parse {path}: {source}")]
     Parse {
         path: PathBuf,
@@ -814,6 +836,20 @@ mod tests {
             .expect_err("must refuse");
         assert!(
             matches!(error, WebConfigError::Parse { .. }),
+            "got {error:?}"
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_not_toml_is_told_apart_from_a_bad_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = WebConfig::default_path(Some(dir.path())).expect("path");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, "[ensemble]\nenabled = tru\n").expect("write");
+        let error = WebConfig::load(Some(dir.path()), &env(&[("HOME", "/home/me")]))
+            .expect_err("must refuse");
+        assert!(
+            matches!(error, WebConfigError::Syntax { .. }),
             "got {error:?}"
         );
     }

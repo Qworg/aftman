@@ -41,7 +41,8 @@ pub enum SteerVerdict {
     Refused(String),
 }
 
-/// The most steer answers held before the pump collects them. Steers are written one at a
+/// The most steer answers held before the pump collects them. Only answers to steers being
+/// waited on are held at all ([`RpcTracker::await_steers`]), and steers are written one at a
 /// time and bounded by policy; this only caps what a misbehaving stream can make us hold.
 const MAX_STEER_ANSWERS: usize = 16;
 
@@ -105,20 +106,35 @@ pub struct RpcTracker {
     dialogs: Vec<Dialog>,
     /// Dialog requests seen, answered or not.
     dialogs_seen: usize,
-    /// Answers to steers, by id, drained by the pump.
+    /// Answers to steers, by id, drained by the pump. Only to ids in `awaited_steers`.
     steer_answers: Vec<(String, SteerVerdict)>,
+    /// The ids of the steers written and still waiting for pi's answer, as the pump last
+    /// gave them. An answer to any other id is not to anything aftman is waiting on.
+    awaited_steers: std::collections::HashSet<String>,
     /// pi's steering queue as its last `queue_update` gave it: its length, and the first
     /// message (bounded) for the log.
     steering_queue: (usize, String),
 }
 
 impl RpcTracker {
+    /// The steers now waiting for pi's answer. Set before each chunk is decoded: a steer is
+    /// registered before it is written, and pi answers only after reading it, so its answer
+    /// is never in a chunk read before the steer was registered.
+    pub fn await_steers(&mut self, ids: std::collections::HashSet<String>) {
+        self.awaited_steers = ids;
+    }
+
     /// A `response` to a `steer`. `settled` is whether `agent_settled` came before it.
     pub fn steer_response(&mut self, event: &Value, settled: bool) {
         // An answer without an id is not to anything aftman sent: every steer carries one.
         let Some(id) = event.get("id").and_then(Value::as_str) else {
             return;
         };
+        // Filtered before the cap, not after: the agent can write into pi's stdout, and
+        // answers to ids nobody is waiting for must not fill the cap ahead of pi's real one.
+        if !self.awaited_steers.contains(id) {
+            return;
+        }
         let verdict = if event.get("success").and_then(Value::as_bool) == Some(true) {
             match event
                 .get("data")
@@ -243,7 +259,7 @@ fn bounded_line(text: &str, chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Dialog, MAX_DIALOG_ANSWERS, SteerVerdict, cancel_dialog};
+    use super::{Dialog, MAX_DIALOG_ANSWERS, MAX_STEER_ANSWERS, SteerVerdict, cancel_dialog};
     use crate::output::StreamDecoder;
     use aftman_core::job::WorkerKind;
 
@@ -328,6 +344,7 @@ mod tests {
             answer("steer-2"),
         );
         let mut decoder = StreamDecoder::new(WorkerKind::Pi);
+        decoder.await_steers(["steer-1", "steer-2"].map(str::to_owned).into());
         decoder.push(&stream, &mut |_| {});
         assert_eq!(
             decoder.take_steer_answers(),
@@ -336,6 +353,33 @@ mod tests {
                 ("steer-2".to_owned(), SteerVerdict::QueuedAfterSettle),
             ]
         );
+    }
+
+    #[test]
+    fn only_answers_to_awaited_steers_are_held_so_junk_cannot_fill_the_cap() {
+        let answer = |id: &str, success: bool| {
+            format!(
+                r#"{{"id":"{id}","type":"response","command":"steer","success":{success},"error":"no"}}"#
+            )
+        };
+        let mut stream: String = (0..MAX_STEER_ANSWERS * 4)
+            .map(|n| answer(&format!("junk-{n}"), true) + "\n")
+            .collect();
+        stream.push_str(&(answer("steer-real", false) + "\n"));
+        let mut decoder = StreamDecoder::new(WorkerKind::Pi);
+        decoder.await_steers(["steer-real".to_owned()].into());
+        decoder.push(&stream, &mut |_| {});
+        assert_eq!(
+            decoder.take_steer_answers(),
+            vec![(
+                "steer-real".to_owned(),
+                SteerVerdict::Refused("no".to_owned())
+            )]
+        );
+        // Nothing is waiting: nothing is held.
+        decoder.await_steers(std::collections::HashSet::new());
+        decoder.push(&stream, &mut |_| {});
+        assert!(decoder.take_steer_answers().is_empty());
     }
 
     #[test]

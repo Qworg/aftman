@@ -197,7 +197,9 @@ pi --print --mode json --no-session -- <mission>
   `result.usage` tokens are the run's but `total_cost_usd` is the session's, so the cost is the
   sum of `model_usage_since_last_result[*].costUSD` (the first run's cost plus the resumed run's
   is the total exactly); a claude without that field (2.1.293) gives only `total_cost_usd`,
-  which is the run's on a first run and the session's after a resume.
+  which is the run's on a first run and the session's after a resume. The field present with
+  no `costUSD` in it — `{}` on a failed run (`claude/failed-bad-model.jsonl`) — is treated as
+  absent, so the total is used, never a sum of nothing (which as a float is `-0.0`).
 - The three structured backends agree on almost nothing. `pi` and `claude` envelope events under
   `type`; **`agy` uses `event`**. A decoder that assumed one key produces an empty activity
   summary for the other and reports a busy worker as quiet — a failure that looks like good news,
@@ -299,7 +301,11 @@ the guidance was lost. Queued still never means delivered.
 **These verdicts are advisory.** They are read from pi's stdout, which the agent's own tools can
 write to (a `bash` call can reach `/proc/$PPID/fd/1`). The steer id is a random v7 uuid, so the
 agent cannot address an answer to a steer it has not seen, and only the first answer to an id
-counts; but a worker that forges `agent_settled` or a `queue_update` can still make its steer
+counts. Answers to ids no steer is waiting on are dropped as they are read, before the cap on
+held answers (16) applies: an earlier revision capped first, so a flood of answers with junk ids
+in the same read as pi's real `success: false` pushed the real one out, and the steer waited out
+its 5 s to be reported `Queued` (or, with the session ending, `Rejected` without pi's reason)
+(`junk_steer_answers_cannot_push_out_the_real_one`). A worker that forges `agent_settled` or a `queue_update` can still make its steer
 read as `Rejected` or its queue as undelivered. A verdict therefore only does accounting — the
 steer budget, the record, a line in the log — and decides nothing on its own; like everything a
 worker emits, it is not evidence (§7).
@@ -657,6 +663,13 @@ worker, so this must be decided up front, not discovered at runtime.
 mode = "sandboxed"     # sandboxed | auto-approve | interactive
 ```
 
+**Status (M8): the posture is chosen per run, not in `config.toml`.** `[workers.permissions]`,
+`[workers.pi]` and `[workers] trust_project_config` below are design: the `[workers]` reader reads
+only `resume_on_retry` and refuses every other key as unknown (`invalid_config`,
+[02-lld.md §12](02-lld.md)). What works today is the run's own flags: `--permissions
+sandboxed|auto-approve|interactive` (the run request's `permissions`) and `--external-sandbox`
+(its `external_sandbox`).
+
 ### 8.1 Per-backend permission mapping
 
 There is no single `--sandbox` flag the three CLIs share. `mode` is a *posture* that each backend
@@ -673,10 +686,14 @@ pretending:
 trust of *project-local files* (AGENTS.md, extensions, skills), not tool permissions. So `sandboxed`
 cannot be honoured for `pi` by a CLI flag, and aftman does not silently degrade:
 
-- with `mode = "sandboxed"` and `--worker pi`, startup **fails** with guidance, unless the operator
-  either sets `[workers.pi] sandbox = "container"` to assert that isolation is provided externally
-  (container, VM, or throwaway checkout), or explicitly moves to `mode = "auto-approve"` and sets
-  `AFTMAN_ACK_UNSANDBOXED=1`;
+- with `--permissions sandboxed` (the default) and `--worker pi`, startup **fails** with guidance
+  (`SpecError::SandboxNotExpressible`), unless the operator either passes `--external-sandbox` to
+  assert that isolation is provided externally (container, VM, or throwaway checkout), or
+  explicitly moves to `--permissions auto-approve` and sets `AFTMAN_ACK_UNSANDBOXED=1` in the
+  environment of the client that starts the run. The design's `[workers.pi] sandbox = "container"`
+  would be the configuration-file form of `--external-sandbox`; it is refused today, and the
+  refusal's guidance names only the flag
+  (`pi_with_sandboxed_is_refused_rather_than_silently_downgraded`);
 - this is the honest failure mode. Passing a flag `pi` does not have would crash on launch; passing
   nothing would leave a headless daemon with an unpinned permission posture and no record of it.
 
@@ -689,8 +706,9 @@ project settings, `agy` projects. Aftman does not load it:
 - `agy` and `claude` are not passed `--add-dir` for paths outside the repository, and any
   project-config trust flag is left off.
 
-`[workers] trust_project_config = true` opts back in, is recorded in `meta.json`, and prints a
-warning. This addresses the same threat as [08-security.md §10](08-security.md) item 2 (a malicious
+There is no opt-in today. The design's `[workers] trust_project_config = true` would opt back in,
+be recorded in `meta.json`, and print a warning; until it is built it is refused as an unknown key
+([02-lld.md §12](02-lld.md)), so project-local agent configuration is never loaded. This addresses the same threat as [08-security.md §10](08-security.md) item 2 (a malicious
 repository) one step earlier: instead of noticing drift after the agent has acted, the agent's
 project-local extensions are never loaded.
 
@@ -852,8 +870,9 @@ input (§3.2). The grace and the kill are the same.
    deadline, and nothing of the reading outlives it: the CLI's process group is killed and the
    pipe closed, so a descendant that left the group with `setsid` and still holds stdout costs
    no parked thread (`installed_version`). The probe records a turn only if it
-   decoded, said `agent_settled` without `aborted`, and exited 0 once its input closed
-   (`crates/aftman-cli/src/verified.rs`). With no record, nothing is looked up or run. A record
+   decoded, said `agent_settled` without `aborted`, and exited 0 once its input closed, within
+   the same close grace a run allows (`DEFAULT_CLOSE_GRACE`, §3.2; a longer wait would verify a
+   pi every run then kills) (`crates/aftman-cli/src/verified.rs`). With no record, nothing is looked up or run. A record
    in the format an earlier aftman wrote — before it named the executable — cannot be honoured,
    and the refusal says so (the record's format changed; re-run the probe) rather than claiming
    no probe was ever run. Run the

@@ -1038,13 +1038,28 @@ fn doctor_names_a_config_file_that_is_not_toml_once() {
     std::fs::create_dir_all(&config).expect("config dir");
     std::fs::write(config.join("config.toml"), "[ensemble]\nenabled = tru\n").expect("config");
     let doctor = sb.run(&["doctor"]);
-    assert_eq!(
-        doctor.stdout.matches("not valid TOML").count(),
-        1,
+    // Every wording a TOML syntax error can take: the factory's own, the `toml` crate's
+    // rendering (which the web section used to print, a second time, in several lines), and
+    // the parser's message itself, which both carry.
+    let mentions = [
+        "not valid TOML",
+        "TOML parse error",
+        "cannot parse",
+        "invalid string",
+    ]
+    .iter()
+    .map(|wording| doctor.stdout.matches(wording).count())
+    .max()
+    .unwrap_or_default();
+    assert_eq!(mentions, 1, "{}", doctor.stdout);
+    assert!(!doctor.stdout.contains("[workers]: "), "{}", doctor.stdout);
+    let web = doctor_section(&doctor.stdout, "web");
+    assert!(
+        web.first()
+            .is_some_and(|l| l.contains("not read") && l.contains("under ensemble")),
         "{}",
         doctor.stdout
     );
-    assert!(!doctor.stdout.contains("[workers]: "), "{}", doctor.stdout);
     let retries = doctor_section(&doctor.stdout, "retries");
     assert!(
         retries.first().is_some_and(|l| l.contains("not read")),

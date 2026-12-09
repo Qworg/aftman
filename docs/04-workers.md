@@ -865,8 +865,9 @@ input (§3.2). The grace and the kill are the same.
    deadline, and nothing of the reading outlives it: the CLI's process group is killed and the
    pipe closed, so a descendant that left the group with `setsid` and still holds stdout costs
    no parked thread (`installed_version`). The probe records a turn only if it
-   decoded, said `agent_settled` without `aborted`, and exited 0 once its input closed
-   (`crates/aftman-cli/src/verified.rs`). With no record, nothing is looked up or run. A record
+   decoded, said `agent_settled` without `aborted`, and exited 0 once its input closed, within
+   the same close grace a run allows (`DEFAULT_CLOSE_GRACE`, §3.2; a longer wait would verify a
+   pi every run then kills) (`crates/aftman-cli/src/verified.rs`). With no record, nothing is looked up or run. A record
    in the format an earlier aftman wrote — before it named the executable — cannot be honoured,
    and the refusal says so (the record's format changed; re-run the probe) rather than claiming
    no probe was ever run. Run the

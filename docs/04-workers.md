@@ -117,8 +117,9 @@ pi --print --mode json --no-session -- <mission>
   (`print_timeout: …`) unless that says only `error`; and `pi`'s `errorMessage` on an assistant
   message that stopped with `stopReason: "error"` (seen live as a provider's 429; no recording, so
   its test derives the line from a recorded `message_end`), or its reason for refusing the
-  mission's `prompt` in RPC mode (§3.2). A later `pi` assistant message that
-  stopped otherwise clears it: pi retried, and the error was not the last word. It is the
+  mission's `prompt` in RPC mode (§3.2). A later `pi` assistant message that stopped otherwise,
+  or a later `claude` `result` that is not `is_error`, clears it: the backend retried, and the
+  error was not the last word (its log line stays). It is the
   backend's claim, bounded like any model-reachable text — control sequences removed, flattened to
   one line, at most 500 characters (`activity::TERMINAL_ERROR_CHARS`), and bounded again where
   the observation projects it — and is logged once as `✗ <backend> failed: <reason>`.

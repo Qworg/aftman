@@ -610,10 +610,16 @@ impl StreamDecoder {
                         .or_else(|| event.get("terminal_reason").and_then(Value::as_str))
                         .unwrap_or("claude reported an error without a reason");
                     self.note_terminal_error(reason, emit);
-                } else if let Some(result) = result
-                    && self.activity.assistant_text.trim().is_empty()
-                {
-                    self.append_assistant(result, emit);
+                } else {
+                    // A result that is not an error is the last word: an API error claude
+                    // reported earlier (and retried past) is no longer the terminal one. The
+                    // log keeps its line.
+                    self.activity.terminal_error = None;
+                    if let Some(result) = result
+                        && self.activity.assistant_text.trim().is_empty()
+                    {
+                        self.append_assistant(result, emit);
+                    }
                 }
             }
             // `system/init` names the session before any work, so a run stopped before its
@@ -1342,6 +1348,26 @@ mod tests {
         assert_eq!(failures.len(), 1, "{lines:?}");
         assert_eq!(failures[0], &format!("✗ claude failed: {reason}"));
         assert_readable(&lines);
+    }
+
+    #[test]
+    fn a_claude_api_error_followed_by_a_successful_result_is_not_terminal() -> TestResult {
+        // The recorded synthetic API-error message, then a run that went on to succeed (claude
+        // retried). The success is the last word: a model must not be shown "success" next to
+        // a failure reason, and the probe must not say FAILED.
+        let api_error = CLAUDE_FAILED
+            .lines()
+            .find(|l| l.contains("\"is_api_error_message\":true"))
+            .ok_or("the recording has the synthetic message")?;
+        let stream = format!("{api_error}\n{CLAUDE_FIRST}");
+        let (lines, activity) = decode_all(WorkerKind::Claude, &stream);
+        assert_eq!(activity.terminal_status.as_deref(), Some("success"));
+        assert_eq!(activity.terminal_error, None, "{activity:?}");
+        assert!(
+            lines.iter().any(|l| l.starts_with("✗ claude failed: ")),
+            "the log keeps that it happened: {lines:?}"
+        );
+        Ok(())
     }
 
     #[test]

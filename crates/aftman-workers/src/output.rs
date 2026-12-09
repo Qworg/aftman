@@ -12,7 +12,9 @@
 //! See `crates/aftman-workers/tests/fixtures/` for the recordings and
 //! `docs/04-workers.md` §12 for why they exist.
 
-use aftman_core::activity::{StreamActivity, StreamUsage, ToolCall, bound_terminal_error};
+use aftman_core::activity::{
+    StreamActivity, StreamUsage, ToolCall, bound_terminal_error, is_valid_session_id,
+};
 use aftman_core::job::WorkerKind;
 use serde_json::Value;
 
@@ -388,10 +390,15 @@ impl StreamDecoder {
                     }
                 }
             }
+            // The conversation id is on `init` too, so a run stopped before its `result` can
+            // still be resumed.
+            "init" => self.note_session_id(event.get("conversation_id")),
             "result" => {
                 let Some(result) = event.get("result") else {
                     return;
                 };
+                // An unknown-model failure reports `"conversation_id": ""`: no conversation.
+                self.note_session_id(result.get("conversation_id"));
                 let status = result.get("status").and_then(Value::as_str);
                 self.activity.terminal_status = status.map(ToOwned::to_owned);
                 if status == Some("ERROR") {
@@ -533,6 +540,7 @@ impl StreamDecoder {
                     (false, None) => "success",
                 };
                 self.activity.terminal_status = Some(status.to_owned());
+                self.note_session_id(event.get("session_id"));
                 if let Some(usage) = event.get("usage") {
                     self.activity.usage = Some(StreamUsage {
                         input_tokens: usage.get("input_tokens").and_then(Value::as_u64),
@@ -554,8 +562,25 @@ impl StreamDecoder {
                     self.append_assistant(result, emit);
                 }
             }
-            // `system` and `rate_limit_event` are harness bookkeeping, not agent activity.
+            // `system/init` names the session before any work, so a run stopped before its
+            // `result` can still be resumed. Every other `system` subtype (hook progress), and
+            // `rate_limit_event`, is harness bookkeeping, not agent activity.
+            "system" if event.get("subtype").and_then(Value::as_str) == Some("init") => {
+                self.note_session_id(event.get("session_id"));
+            }
             _ => {}
+        }
+    }
+
+    /// Keep the backend's session id, if it is one [`is_valid_session_id`] accepts.
+    ///
+    /// Anything else — empty, too long, a character outside `[A-Za-z0-9_-]` — is not kept and
+    /// does not replace an id already held: it will be handed back to the CLI as an argument.
+    fn note_session_id(&mut self, id: Option<&Value>) {
+        if let Some(id) = id.and_then(Value::as_str)
+            && is_valid_session_id(id)
+        {
+            self.activity.backend_session_id = Some(id.to_owned());
         }
     }
 
@@ -937,6 +962,89 @@ mod tests {
             assert!(
                 !lines.iter().any(|l| l.starts_with("✗ ")),
                 "{kind:?}: {lines:?}"
+            );
+        }
+    }
+
+    // ---- backend session ids -----------------------------------------------
+
+    /// The sanitized id every recording carries (`tests/fixtures/README.md`).
+    const RECORDED_ID: &str = "00000000-0000-7000-8000-000000000000";
+
+    #[test]
+    fn the_backend_session_id_is_captured_from_claude_and_agy() {
+        // What `--resume <session_id>` and `--conversation <conversation_id>` took when these
+        // were recorded: the resumed run reports the same id.
+        for (kind, text) in [
+            (WorkerKind::Claude, CLAUDE_FIRST),
+            (WorkerKind::Claude, CLAUDE_RESUMED),
+            (WorkerKind::Claude, CLAUDE_FAILED),
+            (WorkerKind::Agy, AGY_FIRST),
+            (WorkerKind::Agy, AGY_RESUMED),
+            (WorkerKind::Agy, AGY_TIMEOUT),
+        ] {
+            let (_, activity) = decode_all(kind, text);
+            assert_eq!(
+                activity.backend_session_id.as_deref(),
+                Some(RECORDED_ID),
+                "{kind:?}"
+            );
+        }
+        // agy's unknown-model failure has `"conversation_id": ""`: there is no conversation.
+        let (_, activity) = decode_all(WorkerKind::Agy, AGY_BAD_MODEL);
+        assert_eq!(activity.backend_session_id, None);
+        // pi runs `--no-session`; its session header's id is not one it can resume.
+        for text in [PI, PI_18, PI_RPC, PI_NO_KEY] {
+            let (_, activity) = decode_all(WorkerKind::Pi, text);
+            assert_eq!(activity.backend_session_id, None);
+        }
+    }
+
+    #[test]
+    fn the_session_id_is_known_before_the_result() {
+        // A run stopped before its `result` can still be resumed.
+        let (_, activity) = decode_all(
+            WorkerKind::Claude,
+            "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"abc-1\"}\n",
+        );
+        assert_eq!(activity.backend_session_id.as_deref(), Some("abc-1"));
+        let (_, activity) = decode_all(
+            WorkerKind::Agy,
+            "{\"event\":\"init\",\"conversation_id\":\"conv_2\",\"init\":{}}\n",
+        );
+        assert_eq!(activity.backend_session_id.as_deref(), Some("conv_2"));
+        // Hook progress carries a session id too, but is not where it is read from.
+        let (_, activity) = decode_all(
+            WorkerKind::Claude,
+            "{\"type\":\"system\",\"subtype\":\"hook_started\",\"session_id\":\"h\"}\n",
+        );
+        assert_eq!(activity.backend_session_id, None);
+    }
+
+    #[test]
+    fn a_session_id_that_could_be_more_than_an_argument_is_not_kept() {
+        // It will be handed back to the CLI as an argv value, so anything outside
+        // `[A-Za-z0-9_-]`, or longer than the cap, is refused rather than escaped — and does
+        // not replace a good id already held.
+        let long = "a".repeat(aftman_core::activity::MAX_SESSION_ID_CHARS + 1);
+        for bad in [
+            "--dangerously-skip-permissions",
+            "a b",
+            "../x",
+            "x\ny",
+            "",
+            long.as_str(),
+        ] {
+            let stream = format!(
+                "{}\n{}\n",
+                serde_json::json!({"type": "system", "subtype": "init", "session_id": "good-1"}),
+                serde_json::json!({"type": "result", "is_error": false, "session_id": bad}),
+            );
+            let (_, activity) = decode_all(WorkerKind::Claude, &stream);
+            assert_eq!(
+                activity.backend_session_id.as_deref(),
+                Some("good-1"),
+                "{bad:?}"
             );
         }
     }

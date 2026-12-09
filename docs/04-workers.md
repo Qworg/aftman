@@ -220,7 +220,11 @@ kernel truncate it or the launch fail opaquely.
   *verifier* mission (§6), not for coding missions.
 - `--conversation <id>` / `--continue` support resume, which is how a `Retry` reuses context when
   the operator enables it (`--resume-on-retry`). Default off: a retry with full context tends to
-  repeat the same mistake.
+  repeat the same mistake. Recorded on agy 1.5.25 (`agy/session-first.jsonl`,
+  `session-resumed.jsonl`): the id is `conversation_id`, on the `init` event and on `result`, and
+  the resumed run reports the same one with `num_turns` 2. The decoder keeps it as
+  `StreamActivity::backend_session_id` (an empty `conversation_id`, which an unknown-model failure
+  reports, is no id). `--resume-on-retry` itself is not built yet.
 - `--input-format stream-json` accepts NDJSON turns on stdin. It allows *follow-up* turns but does
   not deliver input mid-turn, so `supports_steering = false`.
 
@@ -248,11 +252,20 @@ rather than blocking. See §8.1 for the full posture mapping.
   constrained (§6).
 - `--resume <session-id>`, `--continue`, `--fork-session`, and `--session-id` provide session
   continuity. `--bg/--background` starts a detached session and returns an id that can be resumed
-  later.
+  later. Recorded on claude 2.1.340 (`claude/session-first.jsonl`, `session-resumed.jsonl`): the
+  id is `session_id` on `system/init` and on `result`, and `--resume` with it continued the
+  session under the same id. The decoder keeps it as `StreamActivity::backend_session_id`.
 - `--no-session-persistence` is used for verifier missions, which must not pollute the coding
   session.
 - No mid-turn input channel: `supports_steering = false`. A `Steer` degrades to
   stop-then-resume-with-guidance only if `--resume-on-retry` is enabled; otherwise stop/retry.
+
+**The backend session id** (`agy`'s `conversation_id`, `claude`'s `session_id`; `pi` runs
+`--no-session` and has none) is kept for a later `--resume-on-retry`, which will hand it back to the
+CLI as an argument. So it is kept only if it is 1–128 characters of `[A-Za-z0-9_-]` not starting with
+`-` (`activity::is_valid_session_id`); anything else is dropped, and never replaces an id already
+held. It is persisted on `WorkerRecord::activity` but is supervisor bookkeeping, not evidence: it is
+**not** projected into `worker_activity` or the content digest, so no model sees it.
 
 The stdout schema of `stream-json` is verified against a recording
 (`crates/aftman-workers/tests/fixtures/claude/print.jsonl`, claude 2.1.293): `system`,

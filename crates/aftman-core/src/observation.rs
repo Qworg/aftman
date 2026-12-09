@@ -1384,6 +1384,25 @@ mod worker_evidence_tests {
     }
 
     #[test]
+    fn the_backend_session_id_never_reaches_a_model() {
+        // It is what a later resume hands back to the CLI: supervisor bookkeeping, not
+        // evidence, and nothing a check needs to judge a worker.
+        let id = "sess-0123456789abcdef";
+        let activity = StreamActivity {
+            backend_session_id: Some(id.into()),
+            terminal_status: Some("success".into()),
+            lines: 4,
+            ..StreamActivity::default()
+        };
+        let mut o = observation(None);
+        o.activity = Some(WorkerActivityExcerpt::from_activity(&activity));
+        let state = o.state_for(&providers()).to_string();
+        assert!(state.contains("\"terminal_status\":\"success\""), "{state}");
+        assert!(!state.contains(id), "{state}");
+        assert!(!o.content_digest_view().to_string().contains(id));
+    }
+
+    #[test]
     fn state_for_carries_the_observation_note() {
         // The point of #9: a failed observation must be visible to the model, not only in a
         // log. Empty git evidence and a clean tree are otherwise the same state.

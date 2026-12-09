@@ -56,6 +56,25 @@ pub const MAX_TOOL_CALLS: usize = 256;
 /// model a CLI knows, which is what `agy` appends to an unknown-model error.
 pub const TERMINAL_ERROR_CHARS: usize = 500;
 
+/// The longest backend session id kept in [`StreamActivity::backend_session_id`].
+pub const MAX_SESSION_ID_CHARS: usize = 128;
+
+/// Whether a backend's session id may be kept, and later handed back to its CLI as an
+/// argument: 1 to [`MAX_SESSION_ID_CHARS`] characters of ASCII letters, digits, `_` and `-`.
+///
+/// Strict on purpose. The id comes from the worker's own stream, and anything that could be
+/// read as a flag, a path or a second argument is refused rather than escaped: a leading `-`
+/// is refused for that reason, though no recorded id has one.
+#[must_use]
+pub fn is_valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_SESSION_ID_CHARS
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 /// Bound a backend's own failure reason for [`StreamActivity::terminal_error`].
 ///
 /// Terminal control sequences are removed, every remaining run of whitespace (newlines and
@@ -106,6 +125,15 @@ pub struct StreamActivity {
     /// before the field existed decodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_error: Option<String>,
+    /// The backend's own id for the session, which resuming it needs: `claude`'s
+    /// `session_id`, `agy`'s `conversation_id`. `pi` runs `--no-session`, so has none.
+    ///
+    /// Kept only when [`is_valid_session_id`] accepts it, because it is meant to be passed
+    /// back to the CLI as an argument. Supervisor bookkeeping, not evidence: it is **not**
+    /// projected into anything a model sees. Defaulted, so a record written before the field
+    /// existed decodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_session_id: Option<String>,
     /// Lines that did not parse. A stream that is *mostly* unparsed means the backend's
     /// format moved, which is worth surfacing rather than silently showing raw JSON.
     pub unparsed_lines: usize,
@@ -238,9 +266,30 @@ impl StreamActivity {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_TOOL_CALLS, StreamActivity, StreamUsage, TERMINAL_ERROR_CHARS, ToolCall,
-        bound_terminal_error,
+        MAX_SESSION_ID_CHARS, MAX_TOOL_CALLS, StreamActivity, StreamUsage, TERMINAL_ERROR_CHARS,
+        ToolCall, bound_terminal_error, is_valid_session_id,
     };
+
+    #[test]
+    fn only_a_plain_session_id_is_accepted() {
+        assert!(is_valid_session_id("00000000-0000-7000-8000-000000000000"));
+        assert!(is_valid_session_id("abc_DEF-123"));
+        assert!(is_valid_session_id(&"a".repeat(MAX_SESSION_ID_CHARS)));
+        for bad in [
+            "",
+            "-rf",
+            "--resume",
+            "a b",
+            "a/b",
+            "../x",
+            "a\nb",
+            "a;b",
+            "é",
+            &"a".repeat(MAX_SESSION_ID_CHARS + 1),
+        ] {
+            assert!(!is_valid_session_id(bad), "{bad:?}");
+        }
+    }
 
     #[test]
     fn a_terminal_error_is_one_bounded_line_without_controls() {
@@ -264,10 +313,12 @@ mod tests {
             "aborted":null,"terminal_status":"success","unparsed_lines":0,"lines":3}"#;
         let activity: StreamActivity = serde_json::from_str(old)?;
         assert_eq!(activity.terminal_error, None);
+        assert_eq!(activity.backend_session_id, None);
         assert_eq!(activity.terminal_status.as_deref(), Some("success"));
         // And one without a reason writes no key, so the record reads as it did before.
         let written = serde_json::to_string(&activity)?;
         assert!(!written.contains("terminal_error"), "{written}");
+        assert!(!written.contains("backend_session_id"), "{written}");
         Ok(())
     }
 

@@ -976,7 +976,9 @@ Requirements for every backend:
   grandchildren;
 - stdout and stderr are read concurrently and feed `BoundedLog`;
 - termination is **interrupt, then grace, then kill**: `SIGINT`, wait `terminate_grace` (default
-  5s), `SIGKILL` the group;
+  5s), `SIGKILL` the group. For a `pi --mode rpc` session stopped for a timeout or a
+  cancellation, the interrupt is pi's own `abort` command and a closed stdin instead of `SIGINT`
+  ([04-workers.md](04-workers.md) §3.2, §11);
 - launch failure is surfaced as `WorkerStatus::Failed` with the resolved argv and the scrubbed env
   *keys* (never values) in the event;
 - `supports_steering` is honest. A backend that cannot accept mid-turn input returns

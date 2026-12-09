@@ -122,10 +122,9 @@ pub fn is_supervisor_secret(key: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "TYPESAFE_",
         "AFTMAN_",
-        // Provider keys are not granted to a worker by default; an agent normally
-        // authenticates itself through its own login. `inherit_provider_keys` in the
-        // run config opts in explicitly, and every run that does so records which
-        // names were granted.
+        // Provider keys are never granted to a worker; an agent authenticates itself
+        // through its own login. The designed `[workers] inherit_provider_keys` opt-in
+        // is not built (docs/08-security.md §2.2), so `--pass-env` refuses them too.
         "OPENROUTER_API_KEY",
         "ANTHROPIC_API_KEY",
         "OPENAI_API_KEY",

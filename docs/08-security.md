@@ -126,9 +126,12 @@ The design's `[workers] trust_project_config = true` would opt in, be recorded i
 and warn; it is not built, and is refused as an unknown key today, so there is no opt-in. See
 [04-workers.md §8.2](04-workers.md).
 
-Provider keys are *not* granted by default. `[workers] inherit_provider_keys = ["ANTHROPIC_API_KEY"]`
-opts in for backends that need an API key instead of a login, and every run that does so records
-which keys were granted in `meta.json` (names only) and prints a warning.
+Provider keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`) are never granted
+to a worker: an agent authenticates through its own login. They count as supervisor secrets
+(`is_supervisor_secret`), so `--pass-env` refuses them too. The design's
+`[workers] inherit_provider_keys = ["ANTHROPIC_API_KEY"]` would opt in for a backend that needs an
+API key instead of a login, recording the names granted in `meta.json` and warning; it is not
+built, and is refused as an unknown key today.
 
 ### 2.3 Redaction
 

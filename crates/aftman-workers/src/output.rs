@@ -334,15 +334,33 @@ impl StreamDecoder {
     }
 
     fn absorb_pi_usage(&mut self, usage: &Value) {
-        // pi reports per-message usage with a `totalTokens` aggregate; the last message's
-        // figures are the run's, so they overwrite rather than accumulate.
+        // pi reports usage per assistant message — one model request each — and not a running
+        // total: the recorded 1.8.0 run's two requests took 18 538 and then 196 input tokens.
+        // The run's usage is therefore the sum. (An earlier reading took the last message's
+        // figures as the run's, which reported a fraction of the input and of the cost.)
+        fn add<T: std::ops::Add<Output = T>>(held: Option<T>, more: Option<T>) -> Option<T> {
+            match (held, more) {
+                (Some(held), Some(more)) => Some(held + more),
+                (held, more) => held.or(more),
+            }
+        }
+        let held = self.activity.usage.unwrap_or_default();
         self.activity.usage = Some(StreamUsage {
-            input_tokens: usage.get("input").and_then(Value::as_u64),
-            output_tokens: usage.get("output").and_then(Value::as_u64),
-            cost_usd: usage
-                .get("cost")
-                .and_then(|cost| cost.get("total"))
-                .and_then(Value::as_f64),
+            input_tokens: add(
+                held.input_tokens,
+                usage.get("input").and_then(Value::as_u64),
+            ),
+            output_tokens: add(
+                held.output_tokens,
+                usage.get("output").and_then(Value::as_u64),
+            ),
+            cost_usd: add(
+                held.cost_usd,
+                usage
+                    .get("cost")
+                    .and_then(|cost| cost.get("total"))
+                    .and_then(Value::as_f64),
+            ),
         });
     }
 
@@ -815,6 +833,29 @@ mod tests {
         assert!(lines.iter().any(|l| l == "▸ write"), "{lines:?}");
         assert!(lines.iter().any(|l| l == "done"), "{lines:?}");
         assert_readable(&lines);
+        Ok(())
+    }
+
+    #[test]
+    fn pi_usage_is_the_sum_of_its_messages() -> TestResult {
+        // pi reports usage per assistant message — one model request each — not a running
+        // total: the recorded 1.8.0 run's two requests took 18 538 and 196 input tokens. Keeping
+        // only the last one reported 1% of the input and 3% of the cost.
+        let (_, activity) = decode_all(WorkerKind::Pi, PI_18);
+        let usage = activity.usage.ok_or("pi reports usage")?;
+        assert_eq!(usage.input_tokens, Some(18_538 + 196));
+        assert_eq!(usage.output_tokens, Some(55 + 2));
+        let cost = usage.cost_usd.ok_or("pi reports a cost")?;
+        assert!(
+            (cost - (0.005_627_4 + 0.000_171_792)).abs() < 1e-9,
+            "{cost}"
+        );
+
+        // The RPC session: five requests, one of them after the steer.
+        let (_, activity) = decode_all(WorkerKind::Pi, PI_RPC);
+        let usage = activity.usage.ok_or("pi reports usage")?;
+        assert_eq!(usage.input_tokens, Some(249 + 171 + 224 + 239 + 226));
+        assert_eq!(usage.output_tokens, Some(134 + 148 + 88 + 66 + 17));
         Ok(())
     }
 

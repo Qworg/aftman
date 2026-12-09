@@ -82,6 +82,10 @@ pi --print --mode json --no-session -- <mission>
   activity, token usage, and the final assistant text
   (`aftman_workers::output::StreamDecoder`), and the log gets the agent's words and tool names
   rather than the envelopes; it does **not** treat any field as trusted evidence. See §7.
+- `pi` reports usage on each assistant `message_end`, **per model request**, not as a running
+  total (the recorded 1.8.0 run's two requests: 18 538 then 196 input tokens), so the run's
+  tokens and cost are the sum over its messages. `claude` and `agy` report a run total on their
+  `result`, which is taken as it is.
 - The three structured backends agree on almost nothing. `pi` and `claude` envelope events under
   `type`; **`agy` uses `event`**. A decoder that assumed one key produces an empty activity
   summary for the other and reports a busy worker as quiet — a failure that looks like good news,

@@ -24,6 +24,7 @@ pub mod backends;
 pub mod evidence;
 pub mod output;
 pub mod process;
+pub mod rpc;
 pub mod simulated;
 pub mod subprocess;
 

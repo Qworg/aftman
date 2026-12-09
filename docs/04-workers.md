@@ -137,7 +137,7 @@ commands relevant to supervision:
 | Command | Purpose |
 | --- | --- |
 | `{"id":"1","type":"prompt","message":"<mission>"}` | Start the work |
-| `{"type":"steer","message":"<msg>"}` | Queue guidance into the running agent |
+| `{"id":"steer-<n>","type":"steer","message":"<msg>"}` | Queue guidance into the running agent; the id is repeated in pi's answer |
 | `{"type":"follow_up","message":"<msg>"}` | Queue work for after the current run |
 | `{"type":"abort"}` | Stop the current turn |
 | `{"type":"get_state"}` | Session id, model, working directory |
@@ -156,6 +156,30 @@ SteerOutcome::Delivered       // only for backends that acknowledge delivery
 SteerOutcome::Rejected(reason)
 SteerOutcome::Unsupported
 ```
+
+**A steer at the settle.** pi queues a steer whenever it reads one — also after the agent has
+settled, when nothing will take it from the queue (pi 1.8.0 `AgentSession._queueSteer`), and the
+session is closed at the settle. So `steer()` does not report `Queued` when the write succeeds:
+it waits (at most 5 s, `STEER_ACK_TIMEOUT`) for pi's `response` carrying the steer's id, and
+reads it in stream order:
+
+| pi's answer | Outcome |
+| --- | --- |
+| `success: true`, `queued`, before `agent_settled` | `Queued` |
+| `success: true`, `queued`, after `agent_settled` | `Rejected` ("the agent had already settled …") |
+| `success: true`, `handled` (an input handler consumed it) | `Rejected` |
+| `success: false` | `Rejected` with pi's error |
+| none, and the session settled or its stream ended | `Rejected` (not delivered) |
+| none within 5 s, session still running | `Queued` (written, unacknowledged; logged) |
+
+A steer requested once the stream has said `agent_settled` is refused without being written.
+One race is left that no answer can show: pi answers `queued` while the agent is still running,
+then settles without taking the steer (its `agent_settled` extension handlers run after its last
+look at the queue). `Queued` was true when it was said and is not revised; instead the last
+`queue_update` before `agent_settled` (pi's whole steering queue) is checked, and a non-empty
+queue puts a line in the worker's output — *"the agent settled with N steering message(s) it
+had not taken; pi will not deliver them"* — so a person and a model judging the worker both see
+the guidance was lost. Queued still never means delivered.
 
 `SteerRecord` stores the outcome, the raw response, and the queue depth at send time. Policy may
 steer the same worker at most `max_steers_per_worker` times (default 1), because a queue that
@@ -176,8 +200,43 @@ session settled is `Rejected` ("the agent has settled"), not `Unsupported` — t
 steerable. Before
 this, nothing closed stdin and an RPC run could end only at `worker_timeout` or by a policy stop.
 
-`abort` is used for `TerminateReason::Timeout | Cancelled`; `terminate()` sends `abort`, waits
-`terminate_grace`, then kills the process group.
+The wait for the exit after the close is bounded too, by a close grace of 10 s
+(`DEFAULT_CLOSE_GRACE`; the recorded session exited 0.03 s after its close). A session still
+alive then has its process group killed, and a line in its output says so. Such a worker is
+classified **as if it had exited 0**: `Completed` after `agent_settled`, the `StreamError` above
+after a refusal. The agent had said it would not continue; only its shutdown hung, and what the
+work amounts to is for the checks to judge, not for an exit status the supervisor caused.
+
+**Extension dialogs.** pi forwards an extension's `ctx.ui` calls as `extension_ui_request`
+records (pi's `docs/rpc-extension-ui.md`). The *dialog* methods — `select`, `confirm`, `input`,
+`editor` — block the session until the client writes an `extension_ui_response` with the
+request's `id`; the fire-and-forget ones (`notify`, `setStatus`, `setWidget`, `setTitle`,
+`set_editor_text`) expect nothing. No person is attached to a subprocess worker (a herdr pane
+is a different backend, where pi runs in its own TUI), so an unanswered dialog would hold the
+run until `worker_timeout`. Each dialog is answered with pi's documented cancellation,
+
+```json
+{"type":"extension_ui_response","id":"<id>","cancelled":true}
+```
+
+which the extension receives as `undefined` (`select`/`input`/`editor`) or `false`
+(`confirm`). The worker's output gets a line naming the method and the title (one line,
+bounded) and saying aftman cancelled it, so a person reading the log and a model judging the
+worker both see that the agent was refused something it asked for. Fire-and-forget requests
+get no answer and no line. Bounded: at most 32 dialogs per session are answered
+(`rpc::MAX_DIALOG_ANSWERS`); past that one line says so and the rest are left — a dialog with
+a `timeout` resolves itself, one without stalls until `worker_timeout`. An id that is not a
+short string cannot be echoed back and is logged, not answered. The recorded pi 1.8.0
+session (`pi/rpc-steer.jsonl`) has only `setStatus` and `setWidget`.
+
+`abort` is used for `TerminateReason::Timeout | Cancelled` (a `terminate` for either, and the
+worker's own `worker_timeout`): the worker writes `{"type":"abort"}`, then closes stdin, waits
+`terminate_grace`, then kills the process group. pi reads its input in order, so the turn is
+stopped first and the shutdown the close requests does not wait for it; nothing is signalled
+before the kill. If the abort cannot be written — the input is already closed, the session is
+shutting down — the interrupt is `SIGINT`, as for every other backend. `Stopped` and
+`Superseded` keep `SIGINT`. A session that then exits cleanly is recorded `Terminated` with the
+reason, not `Completed`: it ended because it was aborted.
 
 ### 3.3 Mission construction
 
@@ -553,6 +612,10 @@ Identical for every backend:
 interrupt → wait terminate_grace (5s) → kill process group
 ```
 
+The interrupt is `SIGINT` to the group, except for a `pi --mode rpc` session stopped for a
+timeout or a cancellation, whose interrupt is its own `abort` command followed by closing its
+input (§3.2). The grace and the kill are the same.
+
 - Unix: children are started with `process_group(0)`, so `kill(-pgid, SIGKILL)` reaches the whole
   tree. This matters: coding agents spawn shells, test runners, and language servers.
 - **The group is ended whenever the worker exits**, not only when it is terminated: a helper it
@@ -631,9 +694,15 @@ interrupt → wait terminate_grace (5s) → kill process group
    that executable still reports the recorded `--version`. The path is canonical (symlinks
    resolved), so the same `pi` reached through a version manager's per-shell symlink directory
    (fnm's `fnm_multishells/…/bin`) is one file from every shell. The run then starts it by that
-   canonical path, so the file checked is the file run. The probe records a turn only if it
+   canonical path, so the file checked is the file run. `--version` is read within a 10 s
+   deadline, and nothing of the reading outlives it: the CLI's process group is killed and the
+   pipe closed, so a descendant that left the group with `setsid` and still holds stdout costs
+   no parked thread (`installed_version`). The probe records a turn only if it
    decoded, said `agent_settled` without `aborted`, and exited 0 once its input closed
-   (`crates/aftman-cli/src/verified.rs`). With no record, nothing is looked up or run. Run the
+   (`crates/aftman-cli/src/verified.rs`). With no record, nothing is looked up or run. A record
+   in the format an earlier aftman wrote — before it named the executable — cannot be honoured,
+   and the refusal says so (the record's format changed; re-run the probe) rather than claiming
+   no probe was ever run. Run the
    probe from the shell you start runs from: another shell whose `PATH` finds another `pi` is
    refused. The record is per state directory; a daemon with a different state directory than the
    shell that ran `doctor` will not see it, which `doctor` already reports.

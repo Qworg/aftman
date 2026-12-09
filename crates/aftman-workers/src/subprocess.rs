@@ -10,9 +10,10 @@
 //! - **Bounded output.** A worker that prints ten gigabytes must not be able to grow
 //!   the supervisor's footprint, so reads are capped and evicted through
 //!   [`BoundedLog`].
-//! - **Interrupt before kill.** `SIGINT` first, then a bounded grace period, then
-//!   `SIGKILL` to the group. A coding agent that is mid-edit deserves the chance to
-//!   finish the write it started.
+//! - **Interrupt before kill.** `SIGINT` first (for a `pi --mode rpc` session stopped for a
+//!   timeout or a cancellation, its own `abort` and a closed input instead), then a bounded
+//!   grace period, then `SIGKILL` to the group. A coding agent that is mid-edit deserves the
+//!   chance to finish the write it started.
 //! - **A scrubbed environment.** Built through
 //!   [`worker_environment`](crate::worker_environment), never inherited raw.
 //!
@@ -41,8 +42,70 @@ use crate::output::StreamDecoder;
 /// How long to wait between `SIGINT` and `SIGKILL`.
 pub const DEFAULT_TERMINATE_GRACE: Duration = Duration::from_secs(5);
 
+/// How long a long-lived session (`pi --mode rpc`) is given to exit once its input has been
+/// closed — at `agent_settled`, or after pi refused the mission — before its group is ended.
+///
+/// pi documents that it "waits for pending work to finish before exiting, so give it time";
+/// but the agent has already said it will not continue, and the recorded session exited in
+/// 0.03 s. Without a bound, a session whose shutdown hangs held the run until `worker_timeout`.
+pub const DEFAULT_CLOSE_GRACE: Duration = Duration::from_secs(10);
+
 /// The bytes read from a pipe in one call.
 const READ_CHUNK: usize = 8 * 1024;
+
+/// How long `steer` waits for pi to answer a steer before reporting it `Queued` unconfirmed.
+/// pi answers as soon as it has read the command; the recorded answer came at once.
+const STEER_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What a long-lived session's stdout pump reports back to `run`, which owns its input.
+struct SessionChannels {
+    /// The agent has no more work (`agent_settled`, or a refused mission).
+    end: tokio::sync::oneshot::Sender<crate::output::SessionEnd>,
+    /// Extension dialogs to cancel (`crate::rpc`).
+    dialogs: mpsc::Sender<String>,
+    /// pi's answers to steers, for `steer` to wait on.
+    steers: std::sync::Arc<SteerLedger>,
+}
+
+/// What a `steer` waits on: pi's answer to it, read in stream order, and whether the session
+/// has settled or its stream has ended. Shared by the session's stdout pump and `steer`.
+#[derive(Debug, Default)]
+struct SteerLedger {
+    state: Mutex<SteerLedgerState>,
+    changed: tokio::sync::Notify,
+}
+
+#[derive(Debug, Default)]
+struct SteerLedgerState {
+    /// Steers written and not yet given up on, with pi's answer once it is read. Only these
+    /// answers are kept, so this holds no more than the steers in flight.
+    waiting: std::collections::HashMap<String, Option<crate::rpc::SteerVerdict>>,
+    /// `agent_settled` (or a refused mission) has been read.
+    settled: bool,
+    /// The stream has ended: no answer is coming.
+    ended: bool,
+}
+
+impl SteerLedger {
+    fn update(&self, change: impl FnOnce(&mut SteerLedgerState)) {
+        change(
+            &mut self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        self.changed.notify_waiters();
+    }
+
+    fn read<T>(&self, look: impl FnOnce(&SteerLedgerState) -> T) -> T {
+        look(
+            &self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+}
 
 /// How to launch one backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +175,8 @@ pub struct SubprocessWorker {
     kind: WorkerKind,
     source: SpecSource,
     terminate_grace: Duration,
+    /// See [`DEFAULT_CLOSE_GRACE`].
+    close_grace: Duration,
     /// The process group to signal. Zero means no worker is running.
     pgid: std::sync::atomic::AtomicI32,
     /// Held while the group is signalled and while `run` retires it before reaping its
@@ -120,6 +185,13 @@ pub struct SubprocessWorker {
     /// Only ever held for a check and a system call, never across an `await`.
     signal_lock: Mutex<()>,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
+    /// Why the live group was asked to stop, if it was: a session that ends cleanly because
+    /// it was aborted (`docs/04-workers.md` §3.2) has been terminated, not completed.
+    terminating: Mutex<Option<(i32, TerminateReason)>>,
+    /// The live session's steer answers, keyed by its group (`SteerLedger`).
+    steers: Mutex<Option<(i32, std::sync::Arc<SteerLedger>)>>,
+    /// Numbers each steer's id.
+    steer_ids: std::sync::atomic::AtomicU64,
 }
 
 /// A mission file that is removed when this goes out of scope: when the worker ends by any
@@ -169,9 +241,13 @@ impl SubprocessWorker {
             kind,
             source: SpecSource::Fixed(spec),
             terminate_grace: DEFAULT_TERMINATE_GRACE,
+            close_grace: DEFAULT_CLOSE_GRACE,
             pgid: std::sync::atomic::AtomicI32::new(0),
             signal_lock: Mutex::new(()),
             stdin: tokio::sync::Mutex::new(None),
+            terminating: Mutex::new(None),
+            steers: Mutex::new(None),
+            steer_ids: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -191,9 +267,13 @@ impl SubprocessWorker {
                 mission_dir,
             },
             terminate_grace: DEFAULT_TERMINATE_GRACE,
+            close_grace: DEFAULT_CLOSE_GRACE,
             pgid: std::sync::atomic::AtomicI32::new(0),
             signal_lock: Mutex::new(()),
             stdin: tokio::sync::Mutex::new(None),
+            terminating: Mutex::new(None),
+            steers: Mutex::new(None),
+            steer_ids: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -236,6 +316,12 @@ impl SubprocessWorker {
         self
     }
 
+    #[must_use]
+    pub fn with_close_grace(mut self, grace: Duration) -> Self {
+        self.close_grace = grace;
+        self
+    }
+
     /// The argv, when it is fixed. `None` for a per-run backend.
     #[must_use]
     pub fn fixed_spec(&self) -> Option<&CommandSpec> {
@@ -243,6 +329,39 @@ impl SubprocessWorker {
             SpecSource::Fixed(spec) => Some(spec),
             SpecSource::Backend { .. } => None,
         }
+    }
+
+    /// How this worker's input channel speaks, if it has one.
+    fn protocol(&self) -> SteerProtocol {
+        match &self.source {
+            SpecSource::Fixed(spec) => spec.steer,
+            SpecSource::Backend { options, .. } => {
+                if supports_steering(self.kind, options) {
+                    SteerProtocol::PiRpc
+                } else {
+                    SteerProtocol::None
+                }
+            }
+        }
+    }
+
+    /// Why the group `pgid` was asked to stop, if it was.
+    fn termination_of(&self, pgid: i32) -> Option<TerminateReason> {
+        self.terminating
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .filter(|(stopping, _)| *stopping == pgid)
+            .map(|(_, reason)| reason)
+    }
+
+    /// The steer ledger of the session running as `pgid`.
+    fn steer_ledger(&self, pgid: i32) -> Option<std::sync::Arc<SteerLedger>> {
+        self.steers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|(live, _)| *live == pgid)
+            .map(|(_, ledger)| std::sync::Arc::clone(ledger))
     }
 
     fn current_pgid(&self) -> i32 {
@@ -285,6 +404,21 @@ impl SubprocessWorker {
             message: "the child exited before it could be identified".to_owned(),
         })?;
         let pgid = pid as i32;
+        // A stop requested of an earlier group is not this one's, even if the kernel has given
+        // this group the same id.
+        *self
+            .terminating
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        // The session's steer ledger exists before its group is published, so a steer that
+        // sees the group also finds the ledger it waits on.
+        if spec.steer.supports_steering() {
+            *self
+                .steers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some((pgid, std::sync::Arc::new(SteerLedger::default())));
+        }
         self.pgid.store(pgid, std::sync::atomic::Ordering::SeqCst);
 
         // Move stdin into the shared slot so steering can reach it.
@@ -401,18 +535,61 @@ impl SubprocessWorker {
     }
 
     /// Interrupt the group and, if it does not go quietly, kill it.
-    async fn stop_group(&self, pgid: i32) {
+    ///
+    /// The interrupt is `SIGINT`, except for a session with an input channel stopped for a
+    /// timeout or a cancellation: that session is sent `abort` and its input is closed, which
+    /// is pi's own way to stop the turn and then shut down (`docs/04-workers.md` §3.2). A
+    /// signal is what the agent would get from a terminal; `abort` is what it documents for a
+    /// client. If the abort cannot be written (the input is already closed), the interrupt is
+    /// `SIGINT` after all. Either way the kill follows `terminate_grace` later.
+    async fn stop_group(&self, pgid: i32, reason: TerminateReason) {
         if pgid == 0 {
             return;
         }
-        tracing::debug!(pgid, "interrupting the worker process group");
-        self.signal_live(pgid, Signal::SIGINT);
+        if self.abort_session(reason).await {
+            tracing::debug!(pgid, ?reason, "aborted the worker's session");
+        } else {
+            tracing::debug!(pgid, "interrupting the worker process group");
+            self.signal_live(pgid, Signal::SIGINT);
+        }
         tokio::time::sleep(self.terminate_grace).await;
         // Followed by a kill unless `run` has retired the group meanwhile — then the worker
         // exited on the interrupt, its group was killed before the reap, and the id may
         // already belong to someone else.
         tracing::debug!(pgid, "killing the worker process group");
         self.signal_live(pgid, Signal::SIGKILL);
+    }
+
+    /// Send `abort` and close the input, when `reason` calls for it and the session has an
+    /// input channel. `true` if the abort was written.
+    async fn abort_session(&self, reason: TerminateReason) -> bool {
+        if !matches!(
+            reason,
+            TerminateReason::Timeout | TerminateReason::Cancelled
+        ) {
+            return false;
+        }
+        let Some(abort) = self.protocol().abort_command() else {
+            return false;
+        };
+        if self.write_stdin(&abort).await.is_err() {
+            return false;
+        }
+        // The abort first, then the close: pi reads its input in order, so the turn is
+        // stopped before the shutdown that the close requests waits for it.
+        self.close_stdin().await;
+        true
+    }
+
+    /// Dismiss an extension dialog with pi's documented cancellation (`crate::rpc`). The
+    /// worker's output already says it was asked and cancelled.
+    async fn cancel_dialog(&self, id: &str) {
+        match self.write_stdin(&crate::rpc::cancel_dialog(id)).await {
+            Ok(()) => tracing::info!(dialog = id, "cancelled an extension dialog"),
+            Err(error) => {
+                tracing::debug!(dialog = id, %error, "could not cancel an extension dialog");
+            }
+        }
     }
 
     /// Close the worker's input: for a `pi --mode rpc` session, the request to shut down.
@@ -470,8 +647,16 @@ async fn pump(
     activity: std::sync::Arc<Mutex<Option<StreamActivity>>>,
     sink: WorkerEventSink,
     kind: WorkerKind,
-    mut session_end: Option<tokio::sync::oneshot::Sender<crate::output::SessionEnd>>,
+    session: Option<SessionChannels>,
 ) {
+    let (mut session_end, dialogs, steers) = match session {
+        Some(SessionChannels {
+            end,
+            dialogs,
+            steers,
+        }) => (Some(end), Some(dialogs), Some(steers)),
+        None => (None, None, None),
+    };
     // Only a *structured* backend's stdout goes through the decoder. A `Generic` worker's
     // output is already the readable form: decoding it buffers it waiting for a newline it
     // may never have, rescans the buffer on every chunk, and publishes `tool_calls: 0` —
@@ -522,6 +707,36 @@ async fn pump(
                 // Signal after the bytes are visible, so a woken watcher always sees
                 // the output that woke it.
                 sink.activity();
+                // Dialogs to cancel, before the end: a dialog read in the same chunk as the
+                // settle was asked first. The decoder bounds how many there can be, and the
+                // channel holds that many, so nothing waits here.
+                if let Some(decoder) = decoder.as_mut() {
+                    for id in decoder.take_dialogs() {
+                        if let Some(dialogs) = dialogs.as_ref()
+                            && dialogs.try_send(id).is_err()
+                        {
+                            tracing::debug!(
+                                "an extension dialog could not be queued for an answer"
+                            );
+                        }
+                    }
+                }
+                // pi's answers to steers, and whether the session has settled, for a `steer`
+                // waiting on them. Each answer already says whether it came after the settle.
+                if let (Some(decoder), Some(steers)) = (decoder.as_mut(), steers.as_ref()) {
+                    let answers = decoder.take_steer_answers();
+                    let settled = decoder.session_end().is_some();
+                    if !answers.is_empty() || settled {
+                        steers.update(|state| {
+                            for (id, verdict) in answers {
+                                if let Some(slot) = state.waiting.get_mut(&id) {
+                                    *slot = Some(verdict);
+                                }
+                            }
+                            state.settled |= settled;
+                        });
+                    }
+                }
                 // Once only: the session closes its input once.
                 if let Some(end) = decoder.as_ref().and_then(StreamDecoder::session_end)
                     && let Some(sender) = session_end.take()
@@ -534,6 +749,10 @@ async fn pump(
                 break;
             }
         }
+    }
+    // The stream is over: a steer still waiting for its answer will not get one.
+    if let Some(steers) = steers.as_ref() {
+        steers.update(|state| state.ended = true);
     }
     // A truncated multibyte sequence at EOF is lossy, but it is still output.
     if !carry.is_empty() {
@@ -631,11 +850,26 @@ impl Worker for SubprocessWorker {
         // waits for its input to close. The stdout decoder says when the agent has settled
         // (or refused the mission, after which nothing will settle), and the run then closes
         // stdin, which is pi's documented orderly shutdown.
-        let (end_sender, mut end_receiver) = if spec.steer.supports_steering() {
-            let (sender, receiver) = tokio::sync::oneshot::channel();
-            (Some(sender), Some(receiver))
+        //
+        // The same session's extension dialogs block it until they are answered, and no one is
+        // attached to answer them: each is cancelled (`crate::rpc`).
+        //
+        // And it answers each steer; `steer` waits on the ledger `spawn` installed.
+        let steers = self.steer_ledger(pgid);
+        let (session, mut end_receiver, mut dialog_receiver) = if let Some(steers) = steers {
+            let (end, end_receiver) = tokio::sync::oneshot::channel();
+            let (dialogs, dialog_receiver) = mpsc::channel(crate::rpc::MAX_DIALOG_ANSWERS);
+            (
+                Some(SessionChannels {
+                    end,
+                    dialogs,
+                    steers,
+                }),
+                Some(end_receiver),
+                Some(dialog_receiver),
+            )
         } else {
-            (None, None)
+            (None, None, None)
         };
         let stdout_task = child.stdout.take().map(|pipe| {
             tokio::spawn(pump(
@@ -645,7 +879,7 @@ impl Worker for SubprocessWorker {
                 std::sync::Arc::clone(&ctx.activity),
                 sink.clone(),
                 self.kind,
-                end_sender,
+                session,
             ))
         });
         let stderr_task = child.stderr.take().map(|pipe| {
@@ -661,21 +895,41 @@ impl Worker for SubprocessWorker {
         });
 
         let mut refused: Option<String> = None;
+        // The session's work was over, but it did not exit after its input closed, and its
+        // group was ended for it.
+        let mut ended_after_close = false;
         let exit = async {
             let exit = self.end_group_on_exit(&mut child, pgid);
             tokio::pin!(exit);
-            if let Some(receiver) = end_receiver.as_mut() {
-                tokio::select! {
-                    status = &mut exit => return status,
-                    end = receiver => {
-                        // `Err`: the stream ended without saying; the exit decides.
-                        if let Ok(end) = end {
-                            if let crate::output::SessionEnd::Refused(why) = end {
-                                refused = Some(why);
-                            }
-                            self.close_stdin().await;
-                        }
+            if let (Some(receiver), Some(dialogs)) =
+                (end_receiver.as_mut(), dialog_receiver.as_mut())
+            {
+                let end = loop {
+                    tokio::select! {
+                        biased;
+                        status = &mut exit => return status,
+                        Some(id) = dialogs.recv() => self.cancel_dialog(&id).await,
+                        end = &mut *receiver => break end,
                     }
+                };
+                // `Err`: the stream ended without saying; the exit decides.
+                if let Ok(end) = end {
+                    if let crate::output::SessionEnd::Refused(why) = end {
+                        refused = Some(why);
+                    }
+                    self.close_stdin().await;
+                    // Bounded: the agent has said it will not continue, so a shutdown that
+                    // hangs is not worth `worker_timeout`.
+                    if let Ok(status) = tokio::time::timeout(self.close_grace, &mut exit).await {
+                        return status;
+                    }
+                    tracing::warn!(
+                        pgid,
+                        grace = ?self.close_grace,
+                        "the session did not exit after its input closed; ending its group"
+                    );
+                    ended_after_close = true;
+                    self.signal_live(pgid, Signal::SIGKILL);
                 }
             }
             exit.await
@@ -688,6 +942,10 @@ impl Worker for SubprocessWorker {
                     refused.take().unwrap_or_default()
                 ),
             },
+            // The agent settled and its input was closed; only its shutdown hung. That is
+            // classified as if it had exited 0 — the work had settled, and what it amounts
+            // to is for the checks to judge — and the log says what was done.
+            Ok(Ok(_)) if ended_after_close => WorkerOutcome::Completed,
             Ok(Ok(status)) => {
                 if status.success() {
                     WorkerOutcome::Completed
@@ -707,12 +965,25 @@ impl Worker for SubprocessWorker {
             }
             Err(_elapsed) => {
                 // Timed out: interrupt, then kill the group.
-                self.stop_group(pgid).await;
+                self.stop_group(pgid, TerminateReason::Timeout).await;
                 self.retire(pgid);
                 let _ = child.wait().await;
                 WorkerOutcome::TimedOut
             }
         };
+        if ended_after_close {
+            ctx.output
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(
+                    Stream::Stderr,
+                    &format!(
+                        "aftman: the session did not exit within {}s of its input closing, \
+                         although the agent had finished; its process group was ended\n",
+                        self.close_grace.as_secs_f32()
+                    ),
+                );
+        }
 
         // The pipes reach EOF only when every process holding them exits. The worker's group
         // was killed when its leader exited (`end_group_on_exit`), so a helper it left running
@@ -744,6 +1015,14 @@ impl Worker for SubprocessWorker {
             },
             (outcome, _) => outcome,
         };
+        // A worker asked to stop that then ended by itself — an aborted session closes cleanly
+        // and exits 0 — was terminated, whatever its exit status says.
+        let outcome = match (outcome, self.termination_of(pgid)) {
+            (WorkerOutcome::Completed | WorkerOutcome::Failed { .. }, Some(reason)) => {
+                WorkerOutcome::Terminated { reason }
+            }
+            (outcome, _) => outcome,
+        };
         guard.armed = false;
         self.clear_live(pgid);
         if let Some(ledger) = &ctx.ledger {
@@ -754,27 +1033,50 @@ impl Worker for SubprocessWorker {
     }
 
     async fn steer(&self, message: &str) -> Result<SteerOutcome, WorkerError> {
-        let protocol = match &self.source {
-            SpecSource::Fixed(spec) => spec.steer,
-            SpecSource::Backend { options, .. } => {
-                if supports_steering(self.kind, options) {
-                    SteerProtocol::PiRpc
-                } else {
-                    SteerProtocol::None
-                }
-            }
-        };
-        let Some(line) = protocol.steer_command(message) else {
+        let protocol = self.protocol();
+        let id = format!(
+            "steer-{}",
+            self.steer_ids
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1
+        );
+        let Some(line) = protocol.steer_command(message, &id) else {
             return Ok(SteerOutcome::Unsupported);
         };
-        if self.current_pgid() == 0 {
+        let pgid = self.current_pgid();
+        if pgid == 0 {
             // Accepting a steer for a worker that is not running would count against
             // the steer budget and misrepresent what happened.
             return Ok(SteerOutcome::Rejected {
                 reason: "worker is not running".to_owned(),
             });
         }
-        match self.write_stdin(&line).await {
+        let ledger = self.steer_ledger(pgid);
+        if let Some(ledger) = &ledger {
+            if ledger.read(|state| state.settled) {
+                // Written now, it would be queued where nothing takes it.
+                return Ok(SteerOutcome::Rejected {
+                    reason: SETTLED.to_owned(),
+                });
+            }
+            ledger.update(|state| {
+                state.waiting.insert(id.clone(), None);
+            });
+        }
+        let written = self.write_stdin(&line).await;
+        if written.is_ok()
+            && let Some(ledger) = &ledger
+        {
+            let verdict = await_steer_answer(ledger, &id).await;
+            let (settled, ended) = ledger.read(|state| (state.settled, state.ended));
+            return Ok(steer_outcome(verdict, settled || ended));
+        }
+        if let Some(ledger) = &ledger {
+            ledger.update(|state| {
+                state.waiting.remove(&id);
+            });
+        }
+        match written {
             Ok(()) => {
                 // `Queued`, not `Delivered`: pi documents that a steer is delivered
                 // after the current turn's tool calls finish, and does not guarantee it
@@ -786,7 +1088,7 @@ impl Worker for SubprocessWorker {
             // the backend is no less steerable for it, so this is not `Unsupported`.
             Err(WorkerError::SteeringUnsupported) if protocol.supports_steering() => {
                 Ok(SteerOutcome::Rejected {
-                    reason: "the agent has settled and its session is closing".to_owned(),
+                    reason: SETTLED.to_owned(),
                 })
             }
             Err(WorkerError::SteeringUnsupported) => Ok(SteerOutcome::Unsupported),
@@ -803,10 +1105,79 @@ impl Worker for SubprocessWorker {
             return Ok(());
         }
         tracing::debug!(pgid, ?reason, "terminating the worker process group");
+        {
+            let mut terminating = self
+                .terminating
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // The first reason stands: a re-issued terminate does not rename the stop.
+            if terminating.is_none_or(|(stopping, _)| stopping != pgid) {
+                *terminating = Some((pgid, reason));
+            }
+        }
         // `run` observes the process exit and returns; this call does not need to wait
         // for it, which is what lets a termination interrupt a running worker.
-        self.stop_group(pgid).await;
+        self.stop_group(pgid, reason).await;
         Ok(())
+    }
+}
+
+/// Why a steer to a settled session is refused.
+const SETTLED: &str = "the agent has settled and its session is closing";
+
+/// Wait, bounded by [`STEER_ACK_TIMEOUT`], for pi's answer to the steer `id`; `None` if the
+/// stream ended or the wait ran out first. The steer is no longer waited on afterwards.
+async fn await_steer_answer(ledger: &SteerLedger, id: &str) -> Option<crate::rpc::SteerVerdict> {
+    let deadline = tokio::time::Instant::now() + STEER_ACK_TIMEOUT;
+    let verdict = loop {
+        // Registered before the look, so an answer recorded in between still wakes this.
+        let changed = ledger.changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let (answer, ended) =
+            ledger.read(|state| (state.waiting.get(id).cloned().flatten(), state.ended));
+        if answer.is_some() || ended {
+            break answer;
+        }
+        if tokio::time::timeout_at(deadline, changed).await.is_err() {
+            break None;
+        }
+    };
+    ledger.update(|state| {
+        state.waiting.remove(id);
+    });
+    verdict
+}
+
+/// What a written steer amounts to, given pi's answer (if one came) and whether the session
+/// had settled or ended by the time the wait was over (`docs/04-workers.md` §3.2).
+fn steer_outcome(verdict: Option<crate::rpc::SteerVerdict>, over: bool) -> SteerOutcome {
+    use crate::rpc::SteerVerdict;
+    match verdict {
+        // Accepted while the agent was still running. Not `Delivered`: pi delivers a steer
+        // after the current turn's tool calls, and does not guarantee it stays queued.
+        Some(SteerVerdict::Queued) => SteerOutcome::Queued,
+        Some(SteerVerdict::QueuedAfterSettle) => SteerOutcome::Rejected {
+            reason: "the agent had already settled: pi queued the steer, but nothing will take \
+                     it from the queue and the session is closing"
+                .to_owned(),
+        },
+        Some(SteerVerdict::Handled) => SteerOutcome::Rejected {
+            reason: "an input handler in pi consumed the steer; it was not queued for the agent"
+                .to_owned(),
+        },
+        Some(SteerVerdict::Refused(reason)) => SteerOutcome::Rejected { reason },
+        None if over => SteerOutcome::Rejected {
+            reason: "the agent settled, or its session ended, before pi acknowledged the steer; \
+                     it will not be delivered"
+                .to_owned(),
+        },
+        // Written to a running session that did not answer in time: accepted as far as
+        // aftman can tell, and as unconfirmed as any `Queued`.
+        None => {
+            tracing::warn!("pi did not acknowledge a steer in time; reporting it queued");
+            SteerOutcome::Queued
+        }
     }
 }
 
@@ -960,13 +1331,21 @@ mod tests {
     async fn an_rpc_session_is_not_closed_at_agent_end() -> TestResult {
         // pi documents that a retry, compaction, a steer or follow-up work can follow
         // `agent_end`. Closing the input there would cut that work off.
-        let worker = SubprocessWorker::new(
-            WorkerKind::Pi,
-            rpc_session(&[r#"{"type":"agent_start"}"#, r#"{"type":"agent_end"}"#]),
-        );
+        // The timeout itself aborts the session and closes its input, so the stand-in says
+        // whether the close it saw came after an `abort`.
+        let mut session = spec(concat!(
+            "read -r prompt; printf '%s\\n' '{\"type\":\"agent_start\"}' '{\"type\":\"agent_end\"}'; ",
+            "last=; while read -r line; do last=$line; done; ",
+            "case \"$last\" in *abort*) echo 'closed after abort' >&2;; ",
+            "*) echo 'input closed' >&2;; esac"
+        ));
+        session.steer = SteerProtocol::PiRpc;
+        let worker = SubprocessWorker::new(WorkerKind::Pi, session)
+            .with_terminate_grace(Duration::from_millis(500));
         let (outcome, text) = drive(&worker, ctx(fresh_log(), Duration::from_secs(1))).await?;
         assert_eq!(outcome, WorkerOutcome::TimedOut, "{text}");
         assert!(!text.contains("input closed"), "{text}");
+        assert!(text.contains("closed after abort"), "{text}");
         Ok(())
     }
 
@@ -994,6 +1373,193 @@ mod tests {
                     assert!(message.contains(reason), "{message}");
                 }
                 other => return Err(format!("expected a failure, got {other:?}").into()),
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_extension_dialog_is_cancelled_and_fire_and_forget_is_left_alone() -> TestResult {
+        // pi's RPC extension UI: a `confirm` blocks the session until the client answers with
+        // the request's id. Nobody answered, so an extension that asked hung a `--steer` run
+        // until `worker_timeout`. `setStatus` expects no answer and must get none.
+        let mut session = spec(concat!(
+            "read -r prompt; ",
+            "printf '%s\\n' '{\"type\":\"extension_ui_request\",\"id\":\"s-1\",\"method\":\"setStatus\",\"statusKey\":\"k\",\"statusText\":\"x\"}'; ",
+            "printf '%s\\n' '{\"type\":\"extension_ui_request\",\"id\":\"d-1\",\"method\":\"confirm\",\"title\":\"Allow dangerous command?\",\"message\":\"rm -rf\"}'; ",
+            "read -r answer; echo \"answer: $answer\" >&2; ",
+            "printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'; ",
+            "while read -r extra; do echo \"extra: $extra\" >&2; done"
+        ));
+        session.steer = SteerProtocol::PiRpc;
+        let worker = SubprocessWorker::new(WorkerKind::Pi, session);
+        let started = tokio::time::Instant::now();
+        let (outcome, text) = drive(&worker, ctx(fresh_log(), Duration::from_secs(5))).await?;
+        assert_eq!(outcome, WorkerOutcome::Completed, "{text}");
+        assert!(started.elapsed() < Duration::from_secs(4), "{text}");
+        assert!(
+            text.contains(
+                r#"answer: {"type":"extension_ui_response","id":"d-1","cancelled":true}"#
+            ) || text.contains(
+                r#"answer: {"cancelled":true,"id":"d-1","type":"extension_ui_response"}"#
+            ),
+            "the dialog is answered with pi's cancellation: {text}"
+        );
+        assert!(!text.contains("extra:"), "nothing else is written: {text}");
+        assert!(
+            text.contains("asked to confirm \"Allow dangerous command?\"")
+                && text.contains("cancelled it"),
+            "the log says what was asked and that aftman cancelled it: {text}"
+        );
+        Ok(())
+    }
+
+    /// A stand-in for `pi --mode rpc` that starts, waits for one steer, and then prints
+    /// `after` — shell lines that may use `$id`, the id the steer carried.
+    fn steered_session(after: &str) -> CommandSpec {
+        let mut session = spec(&format!(
+            r#"read -r prompt
+printf '%s\n' '{{"type":"agent_start"}}'
+read -r steer
+id=$(printf '%s' "$steer" | sed 's/.*"id":"\([^"]*\)".*/\1/')
+{after}
+while read -r extra; do :; done"#
+        ));
+        session.steer = SteerProtocol::PiRpc;
+        session
+    }
+
+    const QUEUED: &str = r#"printf '{"id":"%s","type":"response","command":"steer","success":true,"data":{"disposition":"queued"}}\n' "$id""#;
+    const SETTLED_EVENT: &str = r#"printf '%s\n' '{"type":"agent_settled","aborted":false}'"#;
+
+    /// Run `session`, steer it once it is up, and return the steer's outcome, the run's
+    /// outcome, and its output.
+    async fn steer_once(
+        session: CommandSpec,
+    ) -> Result<(SteerOutcome, WorkerOutcome, String), Box<dyn std::error::Error>> {
+        let worker = Arc::new(SubprocessWorker::new(WorkerKind::Pi, session));
+        let context = ctx(fresh_log(), Duration::from_secs(20));
+        let log = Arc::clone(&context.output);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let running = {
+            let worker = Arc::clone(&worker);
+            tokio::spawn(async move { worker.run(context, WorkerEventSink::new(tx)).await })
+        };
+        until_running(&worker).await;
+        let steered = worker.steer("also add a test").await?;
+        let outcome = tokio::time::timeout(Duration::from_secs(15), running).await???;
+        let text = log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tail(64 * 1024)
+            .to_owned();
+        Ok((steered, outcome, text))
+    }
+
+    #[tokio::test]
+    async fn a_steer_pi_queues_after_the_agent_settled_is_not_reported_queued() -> TestResult {
+        // The race: the steer is written as the agent settles. pi still queues it and answers
+        // "queued", but nothing will take it from the queue, and the session is closed at the
+        // settle. Reporting that as `Queued` counted guidance against the budget that the
+        // agent never saw.
+        let session = steered_session(&format!(
+            "{SETTLED_EVENT}\nprintf '%s\\n' '{{\"type\":\"queue_update\",\"steering\":[\"also add a test\"],\"followUp\":[]}}'\n{QUEUED}"
+        ));
+        let (steered, outcome, text) = steer_once(session).await?;
+        match &steered {
+            SteerOutcome::Rejected { reason } => assert!(reason.contains("settled"), "{reason}"),
+            other => return Err(format!("expected a rejection, got {other:?}: {text}").into()),
+        }
+        assert_eq!(outcome, WorkerOutcome::Completed, "{text}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_steer_pi_takes_before_it_settles_is_queued() -> TestResult {
+        // The recorded shape: queued, then taken from the queue at the next turn.
+        let session = steered_session(&format!(
+            "printf '%s\\n' '{{\"type\":\"queue_update\",\"steering\":[\"also add a test\"],\"followUp\":[]}}'\n{QUEUED}\nprintf '%s\\n' '{{\"type\":\"queue_update\",\"steering\":[],\"followUp\":[]}}'\n{SETTLED_EVENT}"
+        ));
+        let (steered, outcome, text) = steer_once(session).await?;
+        assert_eq!(steered, SteerOutcome::Queued, "{text}");
+        assert_eq!(outcome, WorkerOutcome::Completed, "{text}");
+        assert!(!text.contains("had not taken"), "{text}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_steer_left_in_the_queue_at_the_settle_is_logged_as_undelivered() -> TestResult {
+        // Queued while the agent was running, so `Queued` was the truth when it was said; but
+        // pi settled without taking it. The session is closed now, so it never will.
+        let session = steered_session(&format!(
+            "printf '%s\\n' '{{\"type\":\"queue_update\",\"steering\":[\"also add a test\"],\"followUp\":[]}}'\n{QUEUED}\nsleep 0.3\n{SETTLED_EVENT}"
+        ));
+        let (steered, outcome, text) = steer_once(session).await?;
+        assert_eq!(steered, SteerOutcome::Queued, "{text}");
+        assert_eq!(outcome, WorkerOutcome::Completed, "{text}");
+        assert!(
+            text.contains("settled with 1 steering message(s) it had not taken")
+                && text.contains("also add a test"),
+            "{text}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_steer_pi_refuses_or_handles_is_rejected_with_its_reason() -> TestResult {
+        for (answer, reason) in [
+            (
+                r#"printf '{"id":"%s","type":"response","command":"steer","success":false,"error":"Extension commands are not allowed"}\n' "$id""#,
+                "Extension commands are not allowed",
+            ),
+            (
+                r#"printf '{"id":"%s","type":"response","command":"steer","success":true,"data":{"disposition":"handled"}}\n' "$id""#,
+                "input handler",
+            ),
+        ] {
+            let session = steered_session(&format!("{answer}\n{SETTLED_EVENT}"));
+            let (steered, _, text) = steer_once(session).await?;
+            match &steered {
+                SteerOutcome::Rejected { reason: why } => assert!(why.contains(reason), "{why}"),
+                other => return Err(format!("expected a rejection, got {other:?}: {text}").into()),
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_session_that_will_not_exit_after_its_input_closes_is_ended() -> TestResult {
+        // The input is closed at `agent_settled` (or after a refused prompt), and pi exits.
+        // One that does not held the run until `worker_timeout` — 45 minutes — although the
+        // agent had said it would not continue.
+        let refused = r#"{"id":"mission","type":"response","command":"prompt","success":false,"error":"Model not found: x"}"#;
+        for (last, settled) in [
+            (r#"{"type":"agent_settled","aborted":false}"#, true),
+            (refused, false),
+        ] {
+            let mut session = spec(&format!(
+                "read -r prompt; printf '%s\\n' '{last}'; trap '' INT TERM HUP; sleep 30"
+            ));
+            session.steer = SteerProtocol::PiRpc;
+            let worker = SubprocessWorker::new(WorkerKind::Pi, session)
+                .with_close_grace(Duration::from_millis(300));
+            let started = tokio::time::Instant::now();
+            let (outcome, text) =
+                drive_quiet(&worker, ctx(fresh_log(), Duration::from_secs(5))).await?;
+            assert!(
+                started.elapsed() < Duration::from_secs(4),
+                "ended by the close grace, not the timeout: {:?} {text}",
+                started.elapsed()
+            );
+            assert!(text.contains("process group was ended"), "{text}");
+            if settled {
+                // The work had settled; only the shutdown hung.
+                assert_eq!(outcome, WorkerOutcome::Completed, "{text}");
+            } else {
+                assert!(
+                    matches!(&outcome, WorkerOutcome::StreamError { message } if message.contains("Model not found")),
+                    "{outcome:?}"
+                );
             }
         }
         Ok(())
@@ -1326,6 +1892,91 @@ mod tests {
 
         let outcome = handle.await??;
         assert!(!outcome.is_success(), "{outcome:?}");
+        Ok(())
+    }
+
+    /// A stand-in for `pi --mode rpc` that answers `abort` the way pi documents: the turn
+    /// stops, `agent_settled` says it was aborted, and the session ends when its input closes.
+    /// A `SIGINT` kills it before it can say "got abort".
+    fn abortable_session() -> CommandSpec {
+        let mut spec = spec(concat!(
+            "read -r prompt; printf '%s\\n' '{\"type\":\"agent_start\"}'; ",
+            "while read -r line; do case \"$line\" in *'\"abort\"'*) echo 'got abort' >&2; ",
+            "printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":true}';; esac; done; ",
+            "echo 'input closed' >&2"
+        ));
+        spec.steer = SteerProtocol::PiRpc;
+        spec
+    }
+
+    /// Wait until `worker` has a live group and its stream has been read.
+    async fn until_running(worker: &SubprocessWorker) {
+        for _ in 0..200 {
+            if worker.current_pgid() != 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The prompt has been written by the time `run` waits; give the script a moment to
+        // reach its read loop.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_rpc_session_aborts_it_before_any_signal() -> TestResult {
+        // docs/04-workers.md §3.2: `terminate` sends `abort` for a timeout or a cancellation.
+        // The code sent SIGINT to the group instead, which an RPC client is not documented to
+        // send, and which ended the session before it could stop its turn.
+        let worker = Arc::new(SubprocessWorker::new(WorkerKind::Pi, abortable_session()));
+        let context = ctx(fresh_log(), Duration::from_secs(30));
+        let log = Arc::clone(&context.output);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let running = {
+            let worker = Arc::clone(&worker);
+            tokio::spawn(async move { worker.run(context, WorkerEventSink::new(tx)).await })
+        };
+        until_running(&worker).await;
+        let started = tokio::time::Instant::now();
+        let stopping = {
+            let worker = Arc::clone(&worker);
+            tokio::spawn(async move { worker.terminate(TerminateReason::Cancelled).await })
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(10), running).await???;
+        let text = log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tail(64 * 1024)
+            .to_owned();
+        assert!(text.contains("got abort"), "{text}");
+        assert!(text.contains("input closed"), "{text}");
+        assert!(
+            started.elapsed() < DEFAULT_TERMINATE_GRACE,
+            "the session ended on the abort, not on the kill: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            outcome,
+            WorkerOutcome::Terminated {
+                reason: TerminateReason::Cancelled
+            },
+            "a session that closed cleanly because it was aborted was terminated: {text}"
+        );
+        stopping.await??;
+        // Terminating it again is still not an error.
+        worker.terminate(TerminateReason::Cancelled).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_rpc_session_that_times_out_is_aborted_too() -> TestResult {
+        let worker = SubprocessWorker::new(WorkerKind::Pi, abortable_session());
+        let started = tokio::time::Instant::now();
+        let (outcome, text) =
+            drive_quiet(&worker, ctx(fresh_log(), Duration::from_millis(400))).await?;
+        assert_eq!(outcome, WorkerOutcome::TimedOut, "{text}");
+        assert!(text.contains("got abort"), "{text}");
+        assert!(text.contains("input closed"), "{text}");
+        assert!(started.elapsed() < Duration::from_secs(10), "{text}");
         Ok(())
     }
 

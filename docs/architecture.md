@@ -776,7 +776,7 @@ sequenceDiagram
     end
     alt terminate (Stop, Cancel, Supersede, Timeout)
         R->>B: terminate(reason)
-        B->>G: SIGINT to the group
+        B->>G: SIGINT to the group (pi RPC, Timeout or Cancel: abort + close stdin)
         Note over B,G: wait terminate_grace (5 s)
         B->>G: SIGKILL to the group, only if still live
     else worker exits by itself

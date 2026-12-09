@@ -715,7 +715,7 @@ Variant notes, because three of these were previously cited in prose without exi
 
 - `RunCreated` — payload `{repo, launch?}`. `launch` is the opaque, bounded
   `RuntimeDeps::launch` map (how the worker was launched: `permissions`, `external_sandbox`,
-  `steering`); see §11. Core never reads it.
+  `steering`, `resume_on_retry`); see §11. Core never reads it.
 - `WorkerTerminated` — payload `{worker_id, cause, reason, ...}`. `cause: "orphaned"` (written by
   restart recovery for a worker its dead supervisor left behind) adds `pgid`, `result`
   (`killed` | `already_gone` | `unverified`) and `detail`.
@@ -1057,7 +1057,7 @@ Methods (every params struct rejects unknown fields; a method with no params acc
 | --- | --- | --- |
 | `daemon.status` | none | `{version, uptime_secs, pid, runs_total, runs_active}` |
 | `daemon.stop` | none | `{ok}` (graceful shutdown) |
-| `run.start` | `repo, job` + optional `worker, cmd, permissions, effort, steer, external_sandbox, model, verify, ensemble, simulate_model, env` (the flags of `aftman run`) | `{run_id}` |
+| `run.start` | `repo, job` + optional `worker, cmd, permissions, effort, steer, external_sandbox, model, verify, ensemble, resume_on_retry, simulate_model, env` (the flags of `aftman run`) | `{run_id}` |
 | `run.list` | `status?[], limit?, cursor?` | `{runs: RunSummary[], next_cursor}` |
 | `run.get` | `run_id` | `RunState` |
 | `run.events` | `run_id, from_seq?, limit?` | `{events: EventEnvelope[], has_more}` |

@@ -76,9 +76,10 @@ supervision they actually have.
 ### 2.1 Resuming on a retry (`--resume-on-retry`)
 
 `claude` and `agy` keep a session that a later run of the CLI can continue (§4, §5). With
-`--resume-on-retry` (or `[workers] resume_on_retry = true`; **off by default**, because a retry
-with the whole earlier context tends to repeat the same mistake), the coding worker a `Retry`
-starts continues the session of the worker it replaces.
+`--resume-on-retry` (or `[workers] resume_on_retry = true` in `config.toml`; **off by default**,
+because a retry with the whole earlier context tends to repeat the same mistake;
+[07-surfaces.md §4](07-surfaces.md)), the coding worker a `Retry` starts continues the session of
+the worker it replaces.
 
 **Policy is unchanged.** Whether there is a retry is policy's decision, as before; the setting is
 read only by the runtime, when it executes the `Retry` policy selected, and it changes *how* the

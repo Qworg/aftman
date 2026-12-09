@@ -283,6 +283,7 @@ pub async fn doctor(
         }
     }
     ensemble_section(ctx, &mut problems)?;
+    retries_section(ctx, &mut problems)?;
     outln!()?;
     outln!(
         "git         {} (not needed by aftman; repositories are read in-process)",
@@ -307,6 +308,35 @@ pub async fn doctor(
     }
     outln!("ready for a live run")?;
     Ok(exit::FINISHED)
+}
+
+/// What a retry does with the session of the worker it replaces, as a run would load it
+/// (`docs/04-workers.md` §2.1).
+fn retries_section(ctx: &Ctx, problems: &mut bool) -> Result<(), CliError> {
+    outln!()?;
+    outln!("retries")?;
+    match crate::factory::load_workers_from(ctx.inputs.config_file.as_deref()) {
+        Ok(settings) => {
+            outln!(
+                "  resume on retry {} ([workers] resume_on_retry; --resume-on-retry turns it on \
+                 for one run)",
+                if settings.resume_on_retry {
+                    "on"
+                } else {
+                    "off"
+                }
+            )?;
+            outln!(
+                "                  continues claude (--resume) and agy (--conversation); pi and \
+                 generic always start fresh"
+            )?;
+        }
+        Err(error) => {
+            outln!("  INVALID     {error}")?;
+            *problems = true;
+        }
+    }
+    Ok(())
 }
 
 /// The `[ensemble]` table as a run would load it (`docs/06-ensemble.md` §12).

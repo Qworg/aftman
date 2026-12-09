@@ -596,6 +596,19 @@ impl FactoryRuntime {
         }
     }
 
+    /// The configuration this runtime runs with.
+    #[must_use]
+    pub fn config(&self) -> &RunConfig {
+        &self.deps.config
+    }
+
+    /// How the worker is launched, as the composition root described it (`RUN_CREATED`'s
+    /// `launch`, before bounding).
+    #[must_use]
+    pub fn launch(&self) -> &BTreeMap<String, String> {
+        &self.deps.launch
+    }
+
     /// Run one job to a terminal state, with no control channel attached.
     ///
     /// This is the `--no-daemon` path: equivalent to [`FactoryRuntime::start`]

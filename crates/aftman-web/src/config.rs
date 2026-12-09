@@ -513,6 +513,10 @@ struct RawFile {
     #[serde(default)]
     #[allow(dead_code)]
     ensemble: Option<toml::Value>,
+    /// The `[workers]` table belongs to the run factory too; accepted here unread.
+    #[serde(default)]
+    #[allow(dead_code)]
+    workers: Option<toml::Value>,
 }
 
 impl RawFile {
@@ -791,7 +795,8 @@ mod tests {
         std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
         std::fs::write(
             &path,
-            "[web]\nenabled = true\n\n[ensemble]\nenabled = true\nuncertainty_margin = 0.1\n",
+            "[web]\nenabled = true\n\n[ensemble]\nenabled = true\nuncertainty_margin = 0.1\n\n\
+             [workers]\nresume_on_retry = true\n",
         )
         .expect("write");
         let config =

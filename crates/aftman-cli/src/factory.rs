@@ -92,6 +92,31 @@ pub enum FactoryError {
     Evidence(String),
     #[error("{}: [ensemble]: {message}", path.display())]
     Ensemble { path: PathBuf, message: String },
+    #[error("{}: [workers]: {message}", path.display())]
+    Workers { path: PathBuf, message: String },
+}
+
+/// The `[workers]` table of `config.toml`: run-wide worker settings.
+///
+/// `deny_unknown_fields`, so a misspelt key is an error rather than a setting silently not
+/// applied. Only what is built is read; the other keys `docs/04-workers.md` §8 sketches
+/// (`trust_project_config`, `[workers.permissions]`, `[workers.pi]`) are refused until
+/// they are.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerSettings {
+    /// A retry's coding worker continues the session of the worker it replaces
+    /// (`docs/04-workers.md` §2.1). Off by default.
+    #[serde(default)]
+    pub resume_on_retry: bool,
+}
+
+/// `config.toml` as the worker settings read it: `[workers]`, every other table left to
+/// its own reader (which refuses the tables nobody reads).
+#[derive(Debug, Default, serde::Deserialize)]
+struct WorkersFile {
+    #[serde(default)]
+    workers: Option<WorkerSettings>,
 }
 
 /// Everything the factory reads from outside the program, gathered once in `main`
@@ -283,7 +308,12 @@ impl CliFactory {
             ));
         }
 
-        let config = run_config(params)?;
+        let mut config = run_config(params)?;
+        // `--resume-on-retry` turns it on for this run; it never turns off the file's setting.
+        config.resume_on_retry |= load_workers_from(self.inputs.config_file.as_deref())
+            .map_err(|e| config_error(e.to_string()))?
+            .resume_on_retry;
+        config.resume_on_retry |= params.resume_on_retry;
         let mut options = backend_options(params, self.human_available)?;
         let mut launch = BTreeMap::new();
         let (model, jev_budget) = self.build_model(params.simulate_model, &mut launch)?;
@@ -342,6 +372,17 @@ impl CliFactory {
             .to_owned(),
         );
         launch.insert("worker".to_owned(), config.worker.as_str().to_owned());
+        // What a retry does with the replaced worker's session: `on` only matters where the
+        // backend can resume one, and the worker's record says, per retry, what happened.
+        launch.insert(
+            "resume_on_retry".to_owned(),
+            match (config.resume_on_retry, worker.can_resume()) {
+                (false, _) => "off",
+                (true, true) => "on",
+                (true, false) => "on (this backend cannot resume)",
+            }
+            .to_owned(),
+        );
         launch.insert(
             "worker_mode".to_owned(),
             if options.prefer_steering {
@@ -705,6 +746,29 @@ pub fn load_ensemble_from(path: Option<&Path>) -> Result<EnsembleSettings, Facto
     })
 }
 
+/// Load the `[workers]` table from `config.toml`, if the file exists.
+///
+/// # Errors
+/// A file that cannot be read, is not valid TOML, or whose `[workers]` table holds a key
+/// this release does not read. The message names the file and the key.
+pub fn load_workers_from(path: Option<&Path>) -> Result<WorkerSettings, FactoryError> {
+    let Some(path) = path else {
+        return Ok(WorkerSettings::default());
+    };
+    if !path.is_file() {
+        return Ok(WorkerSettings::default());
+    }
+    let source = std::fs::read_to_string(path).map_err(|source| FactoryError::Read {
+        path: path.to_owned(),
+        source,
+    })?;
+    let file: WorkersFile = toml::from_str(&source).map_err(|e| FactoryError::Workers {
+        path: path.to_owned(),
+        message: e.message().to_owned(),
+    })?;
+    Ok(file.workers.unwrap_or_default())
+}
+
 /// The ensemble settings for one run: the `[ensemble]` table, with `--ensemble` (the
 /// protocol's `ensemble: true`) turning it on.
 ///
@@ -1051,6 +1115,96 @@ mod tests {
         assert!(
             factory.prepare(&p, context()).await.is_ok(),
             "disabled: unchanged"
+        );
+    }
+
+    fn config_file(text: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn the_workers_table_is_read_and_a_typo_is_refused() {
+        assert_eq!(load_workers_from(None).unwrap(), WorkerSettings::default());
+        assert!(!WorkerSettings::default().resume_on_retry, "off by default");
+        let (_d, path) =
+            config_file("[ensemble]\nenabled = false\n\n[workers]\nresume_on_retry = true\n");
+        assert!(load_workers_from(Some(&path)).unwrap().resume_on_retry);
+        let (_d, path) = config_file("[workers]\nresume_on_rety = true\n");
+        let error = load_workers_from(Some(&path)).unwrap_err().to_string();
+        assert!(error.contains("resume_on_rety"), "{error}");
+        assert!(error.contains("[workers]"), "{error}");
+        // No table: the default.
+        let (_d, path) = config_file("[web]\nenabled = true\n");
+        assert_eq!(
+            load_workers_from(Some(&path)).unwrap(),
+            WorkerSettings::default()
+        );
+    }
+
+    fn launch_value(prepared: &Prepared, key: &str) -> Option<String> {
+        let rt = &prepared.built.runtime;
+        rt.launch().get(key).cloned()
+    }
+
+    #[tokio::test]
+    async fn resume_on_retry_is_off_unless_the_flag_or_the_file_turns_it_on() {
+        let (dir, factory) = factory();
+        let mut p = params(dir.path());
+        let prepared = factory.prepare(&p, context()).await.unwrap();
+        assert!(!prepared.built.runtime.config().resume_on_retry);
+        assert_eq!(
+            launch_value(&prepared, "resume_on_retry").as_deref(),
+            Some("off")
+        );
+
+        p.resume_on_retry = true;
+        let prepared = factory.prepare(&p, context()).await.unwrap();
+        assert!(prepared.built.runtime.config().resume_on_retry);
+        // The simulation keeps no session, and the record says so.
+        assert_eq!(
+            launch_value(&prepared, "resume_on_retry").as_deref(),
+            Some("on (this backend cannot resume)")
+        );
+
+        let (_d, path) = config_file("[workers]\nresume_on_retry = true\n");
+        let (dir, factory) = factory_with(
+            FactoryInputs {
+                config_file: Some(path.clone()),
+                ..FactoryInputs::empty()
+            },
+            Mode::Embedded,
+        );
+        let mut p = params(dir.path());
+        p.worker = Some("claude".into());
+        let prepared = factory.prepare(&p, context()).await.unwrap();
+        assert!(prepared.built.runtime.config().resume_on_retry);
+        assert_eq!(
+            launch_value(&prepared, "resume_on_retry").as_deref(),
+            Some("on")
+        );
+
+        // A typo in the table refuses the run rather than running without the setting.
+        let (_d, bad) = config_file("[workers]\nresume_on_retri = true\n");
+        let (dir, factory) = factory_with(
+            FactoryInputs {
+                config_file: Some(bad),
+                ..FactoryInputs::empty()
+            },
+            Mode::Embedded,
+        );
+        let error = factory
+            .prepare(&params(dir.path()), context())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, ErrorCode::InvalidConfig);
+        assert!(
+            error.message.contains("resume_on_retri"),
+            "{}",
+            error.message
         );
     }
 

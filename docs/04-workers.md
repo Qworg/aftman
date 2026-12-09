@@ -140,7 +140,7 @@ reads it in stream order:
 | `success: true`, `queued`, after `agent_settled` | `Rejected` ("the agent had already settled …") |
 | `success: true`, `handled` (an input handler consumed it) | `Rejected` |
 | `success: false` | `Rejected` with pi's error |
-| none, and the session settled or its stream ended | `Rejected` (not delivered) |
+| none, and the session settled, its leader exited, or its stream ended | `Rejected` (not delivered) — the leader exiting counts even while a `setsid` descendant still holds stdout open |
 | none within 5 s, session still running | `Queued` (written, unacknowledged; logged) |
 
 A steer requested once the stream has said `agent_settled` is refused without being written.

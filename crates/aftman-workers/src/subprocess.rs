@@ -636,6 +636,13 @@ impl SubprocessWorker {
         if cleared && let Ok(mut slot) = self.stdin.try_lock() {
             *slot = None;
         }
+        // The session is over once its group is retired, whether or not its stream has ended:
+        // a descendant that left the group with `setsid` can hold stdout open indefinitely, and
+        // a steer waiting for an answer from a leader that has exited would otherwise wait out
+        // its timeout and be reported `Queued`.
+        if let Some(ledger) = self.steer_ledger(pgid) {
+            ledger.update(|state| state.ended = true);
+        }
     }
 }
 
@@ -1501,6 +1508,35 @@ while read -r extra; do :; done"#
             text.contains("settled with 1 steering message(s) it had not taken")
                 && text.contains("also add a test"),
             "{text}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_steer_to_a_session_that_exits_is_rejected_even_if_its_stdout_lives_on() -> TestResult
+    {
+        // Review finding F1. The leader read the steer and exited without answering, but a
+        // descendant that left the group with `setsid` still held stdout, so the stream never
+        // ended and the steer waited out its 5 s to be reported `Queued` — for a dead session.
+        // stdout is deliberately not redirected: the descendant keeps the pipe open. It has
+        // left the group before the steer arrives, so the group kill cannot race it.
+        let mut session = spec(concat!(
+            "read -r prompt; printf '%s\\n' '{\"type\":\"agent_start\"}'; ",
+            "setsid sleep 6 & ",
+            "read -r steer; exit 1"
+        ));
+        session.steer = SteerProtocol::PiRpc;
+        let started = tokio::time::Instant::now();
+        let (steered, outcome, text) = steer_once(session).await?;
+        match &steered {
+            SteerOutcome::Rejected { .. } => {}
+            other => return Err(format!("expected a rejection, got {other:?}: {text}").into()),
+        }
+        assert_eq!(outcome, WorkerOutcome::Failed { code: Some(1) }, "{text}");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "the steer did not wait out its timeout: {:?}",
+            started.elapsed()
         );
         Ok(())
     }

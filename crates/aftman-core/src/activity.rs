@@ -75,25 +75,75 @@ pub fn is_valid_session_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// Bound a backend's own failure reason for [`StreamActivity::terminal_error`].
+/// The most characters of a tool name kept, in [`ToolCall::name`] and in the log line.
+pub const TOOL_NAME_CHARS: usize = 64;
+
+/// Bound a tool name a backend reported: [`bound_line`] at [`TOOL_NAME_CHARS`], and `tool`
+/// when nothing is left.
 ///
-/// Terminal control sequences are removed, every remaining run of whitespace (newlines and
-/// tabs included) becomes one space, and the result is capped at [`TERMINAL_ERROR_CHARS`]
-/// characters with a trailing `…` when it was cut. `None` when nothing is left.
+/// The name is the agent's text, written to the readable log as a line of its own and shown
+/// to a model in the tool-name list.
+#[must_use]
+pub fn bound_tool_name(name: &str) -> String {
+    bound_line(name, TOOL_NAME_CHARS).unwrap_or_else(|| "tool".to_owned())
+}
+
+/// The longest terminal status kept in [`StreamActivity::terminal_status`].
+pub const TERMINAL_STATUS_CHARS: usize = 64;
+
+/// What [`StreamActivity::terminal_status`] holds when the backend's status was not a short,
+/// plain word.
+pub const UNRECOGNIZED_STATUS: &str = "unrecognized";
+
+/// Bound a backend's terminal status: kept as it is when it is 1 to [`TERMINAL_STATUS_CHARS`]
+/// characters of ASCII letters, digits and `_` (every status recorded is: `success`,
+/// `error_max_turns`, `SUCCESS`, `ERROR`), and [`UNRECOGNIZED_STATUS`] otherwise.
 ///
-/// One line, because the reason is also written to the readable log as a line of its own, and
-/// a newline in it would let the backend forge the next one.
+/// A status is a word, and it reaches a model. Replacing anything else, rather than cutting
+/// it, keeps a sentence — or 200 000 characters — out of a field a model reads as the
+/// backend's verdict.
+#[must_use]
+pub fn bound_terminal_status(status: &str) -> String {
+    let plain = !status.is_empty()
+        && status.len() <= TERMINAL_STATUS_CHARS
+        && status
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if plain {
+        status.to_owned()
+    } else {
+        UNRECOGNIZED_STATUS.to_owned()
+    }
+}
+
+/// Bound a backend's own failure reason for [`StreamActivity::terminal_error`]: [`bound_line`]
+/// at [`TERMINAL_ERROR_CHARS`].
 #[must_use]
 pub fn bound_terminal_error(text: &str) -> Option<String> {
+    bound_line(text, TERMINAL_ERROR_CHARS)
+}
+
+/// Bound text a backend wrote to one line of at most `cap_chars` characters.
+///
+/// Terminal control sequences are removed, every remaining run of whitespace (newlines and
+/// tabs included) becomes one space, and the result is capped at `cap_chars` characters, the
+/// last of which is `…` when it was cut. `None` when nothing is left (or `cap_chars` is 0).
+///
+/// One line, because such text is also written to the readable log as a line of its own, and
+/// a newline in it would let the backend forge the next one. The cap is a parameter, rather
+/// than a second cut by the caller, so the mark that says the text was cut is never itself
+/// cut off.
+#[must_use]
+pub fn bound_line(text: &str, cap_chars: usize) -> Option<String> {
     let stripped = crate::ansi::strip_control(text);
     let flat = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.is_empty() {
+    if flat.is_empty() || cap_chars == 0 {
         return None;
     }
-    if flat.chars().count() <= TERMINAL_ERROR_CHARS {
+    if flat.chars().count() <= cap_chars {
         return Some(flat);
     }
-    let mut capped: String = flat.chars().take(TERMINAL_ERROR_CHARS - 1).collect();
+    let mut capped: String = flat.chars().take(cap_chars - 1).collect();
     capped.push('…');
     Some(capped)
 }
@@ -114,7 +164,8 @@ pub struct StreamActivity {
     pub usage: Option<StreamUsage>,
     /// `pi` reports whether the run was aborted rather than completing.
     pub aborted: Option<bool>,
-    /// The backend's own terminal status, where it reports one.
+    /// The backend's own terminal status, where it reports one: a short plain word, or
+    /// [`UNRECOGNIZED_STATUS`] (see [`bound_terminal_status`]).
     pub terminal_status: Option<String>,
     /// The backend's own reason for failing, where it gave one: `claude`'s `result.result`
     /// when `is_error`, `agy`'s `result.error` (behind its `finished_reason`) when the status
@@ -129,7 +180,8 @@ pub struct StreamActivity {
     /// `session_id`, `agy`'s `conversation_id`. `pi` runs `--no-session`, so has none.
     ///
     /// Kept only when [`is_valid_session_id`] accepts it, because it is meant to be passed
-    /// back to the CLI as an argument. Supervisor bookkeeping, not evidence: it is **not**
+    /// back to the CLI as an argument; the decoder keeps the first one the stream names and
+    /// none at all if a later one disagrees (`docs/04-workers.md` §5). Supervisor bookkeeping, not evidence: it is **not**
     /// projected into anything a model sees. Defaulted, so a record written before the field
     /// existed decodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -89,8 +89,16 @@ pi --print --mode json --no-session -- <mission>
   rather than the envelopes; it does **not** treat any field as trusted evidence. See §7.
 - `pi` reports usage on each assistant `message_end`, **per model request**, not as a running
   total (the recorded 1.8.0 run's two requests: 18 538 then 196 input tokens), so the run's
-  tokens and cost are the sum over its messages. `claude` and `agy` report a run total on their
-  `result`, which is taken as it is.
+  tokens and cost are the sum over its messages. `claude` and `agy` put a total on their
+  `result`, but **not always the run's**: after a resume it is the session's. Recorded on
+  agy 1.5.25, `result.usage` is the conversation's total (a resumed run's result said 14 847
+  input tokens: the first run's 12 514 plus its own 2 333), so agy's run usage is the sum of its
+  finished steps' `usage`, which equals `result.usage` on a first turn; `result.usage` is used
+  only when no step reported any and `num_turns` is at most 1. Recorded on claude 2.1.340,
+  `result.usage` tokens are the run's but `total_cost_usd` is the session's, so the cost is the
+  sum of `model_usage_since_last_result[*].costUSD` (the first run's cost plus the resumed run's
+  is the total exactly); a claude without that field (2.1.293) gives only `total_cost_usd`,
+  which is the run's on a first run and the session's after a resume.
 - The three structured backends agree on almost nothing. `pi` and `claude` envelope events under
   `type`; **`agy` uses `event`**. A decoder that assumed one key produces an empty activity
   summary for the other and reports a busy worker as quiet — a failure that looks like good news,
@@ -98,6 +106,11 @@ pi --print --mode json --no-session -- <mission>
 - The decoded summary is recorded on the worker (`WorkerRecord::activity`) and reaches the model as
   `worker_activity`: tool-call and failure counts, the distinct tool names, tokens, cost, the
   backend's own terminal status, and its own reason for failing (`terminal_error`, below). The
+  status is a word, and is kept only as one: 1–64 characters of `[A-Za-z0-9_]` (every recorded
+  status is), otherwise `unrecognized` (`activity::bound_terminal_status`, applied by the decoder
+  and again by the projection). A tool name is the agent's text too: it is flattened to one line
+  with no control characters and at most 64 characters (`activity::bound_tool_name`) before it is
+  logged as `▸ <name>`, kept, or projected. The
   **counts** are what make a loop visible — a worker repeating one tool with identical results
   changes the count and nothing else — and they keep counting past the retention cap, because a
   long failing run is exactly the one whose count matters. The summary is published while the
@@ -106,11 +119,14 @@ pi --print --mode json --no-session -- <mission>
   structured backend: `claude`'s `result.result` when `is_error` (and the text of the synthetic
   assistant message carrying an API error, which is the harness speaking and is *not* taken as
   prose); `agy`'s `result.error` when `result.status` is `ERROR`, behind its `finished_reason`
-  (`print_timeout: …`) unless that says only `error`; and `pi`'s `errorMessage` on an assistant
+  (`print_timeout: …`) unless that says only `error` — and, when agy gave neither, the fixed
+  reason `agy reported status ERROR without a reason`, so a reasonless failure is not read as
+  none; and `pi`'s `errorMessage` on an assistant
   message that stopped with `stopReason: "error"` (seen live as a provider's 429; no recording, so
   its test derives the line from a recorded `message_end`), or its reason for refusing the
-  mission's `prompt` in RPC mode (§3.2). A later `pi` assistant message that
-  stopped otherwise clears it: pi retried, and the error was not the last word. It is the
+  mission's `prompt` in RPC mode (§3.2). A later `pi` assistant message that stopped otherwise,
+  or a later `claude` `result` that is not `is_error`, clears it: the backend retried, and the
+  error was not the last word (its log line stays). It is the
   backend's claim, bounded like any model-reachable text — control sequences removed, flattened to
   one line, at most 500 characters (`activity::TERMINAL_ERROR_CHARS`), and bounded again where
   the observation projects it — and is logged once as `✗ <backend> failed: <reason>`.
@@ -193,7 +209,7 @@ compaction, a steer or follow-up work can follow it. The session also ends when 
 to the mission's `prompt` is `success: false` or `disposition: "handled"`: pi documents that no
 run follows either, so no `agent_settled` will come. That worker ends as a `StreamError` carrying
 pi's reason (a bad `--model` is enough to cause it), never as `Completed`. The reason is flattened
-to one line with no control characters and held to 200 characters before it is logged or kept —
+to one line with no control characters and held to 200 characters (the last a `…` when cut) before it is logged or kept —
 it is written as a log line of its own, and a newline in it would forge the next one — and it is
 the activity's `terminal_error` (§3.1) too. A steer sent after the
 session settled is `Rejected` ("the agent has settled"), not `Unsupported` — the backend is still
@@ -334,9 +350,15 @@ rather than blocking. See §8.1 for the full posture mapping.
 
 **The backend session id** (`agy`'s `conversation_id`, `claude`'s `session_id`; `pi` runs
 `--no-session` and has none) is kept for a later `--resume-on-retry`, which will hand it back to the
-CLI as an argument. So it is kept only if it is 1–128 characters of `[A-Za-z0-9_-]` not starting with
-`-` (`activity::is_valid_session_id`); anything else is dropped, and never replaces an id already
-held. It is persisted on `WorkerRecord::activity` but is supervisor bookkeeping, not evidence: it is
+CLI as an argument, and it fails closed: not resuming is safe, resuming the wrong session is not.
+The id kept is the **first** the stream names — `claude`'s `system/init`, `agy`'s `init`, which
+the CLI writes before the agent has run anything — and only if it is 1–128 characters of
+`[A-Za-z0-9_-]` not starting with `-` (`activity::is_valid_session_id`). Every later id must
+agree with it (the `result` repeats it). The worker controls stdout once it runs, and a tool can
+write a `result` line of its own, so an id that is not plain, or a later id that differs, keeps
+**no** id for the rest of the stream, with one log line saying so
+(`✗ <backend> reported more than one session id …`); a planted id never replaces the real one.
+An empty id (agy's `"conversation_id": ""`, no conversation) is no id. It is persisted on `WorkerRecord::activity` but is supervisor bookkeeping, not evidence: it is
 **not** projected into `worker_activity` or the content digest, so no model sees it.
 
 The stdout schema of `stream-json` is verified against a recording

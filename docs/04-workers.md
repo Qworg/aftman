@@ -48,10 +48,15 @@ backend — `--model deepseek/deepseek-flash` was verified working against pi 1.
 default model worked too on 2026-10-20, so it is the *model* rather than the version that
 decides.
 
-**The agent's own tooling can write to the tree.** `pi`'s extension leaves a
-`.pi-lens-probe-home/` directory behind, so a job that says "change nothing else" can never
-complete in an environment where that extension is installed — the tree really did change, and
-the agent usually says so itself. This is a fact about the job, not a supervisor defect.
+**The agent's own tooling can write to the tree.** The live validations found a
+`.pi-lens-probe-home/` directory left in the repository after `pi` runs, so a job that said "change
+nothing else" could not complete — the tree really did change, and the agent usually said so
+itself. The root cause is the `pi-lens` extension: it redirects its log directory to
+`<cwd>/.pi-lens-probe-home` only when the working directory is under `os.tmpdir()`, or in a
+`.claude/worktrees/` worktree, or when `PILENS_PROBE=1` is set. It bit the live validations
+because they used throwaway repositories under `/tmp`; a repository elsewhere, with that variable
+unset, is not affected. Where it does apply it is a fact about the job and the agent's
+environment, not a supervisor defect.
 
 ## 2. One-shot vs. steerable
 

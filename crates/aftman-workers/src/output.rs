@@ -94,6 +94,9 @@ pub struct StreamDecoder {
     /// `agy` reported usage on a finished step, so its run's usage is the steps' sum and its
     /// `result.usage` (the conversation's) is not used.
     agy_steps_reported_usage: bool,
+    /// The stream named two different session ids, or one that is not a plain argument: no id
+    /// is kept for the rest of it. See [`StreamDecoder::note_session_id`].
+    session_id_conflict: bool,
 }
 
 impl std::fmt::Debug for StreamDecoder {
@@ -116,6 +119,7 @@ impl StreamDecoder {
             activity: StreamActivity::default(),
             end: None,
             agy_steps_reported_usage: false,
+            session_id_conflict: false,
         }
     }
 
@@ -420,13 +424,13 @@ impl StreamDecoder {
             }
             // The conversation id is on `init` too, so a run stopped before its `result` can
             // still be resumed.
-            "init" => self.note_session_id(event.get("conversation_id")),
+            "init" => self.note_session_id(event.get("conversation_id"), emit),
             "result" => {
                 let Some(result) = event.get("result") else {
                     return;
                 };
                 // An unknown-model failure reports `"conversation_id": ""`: no conversation.
-                self.note_session_id(result.get("conversation_id"));
+                self.note_session_id(result.get("conversation_id"), emit);
                 let status = result.get("status").and_then(Value::as_str);
                 self.activity.terminal_status = status.map(ToOwned::to_owned);
                 if status == Some("ERROR") {
@@ -580,7 +584,7 @@ impl StreamDecoder {
                     (false, None) => "success",
                 };
                 self.activity.terminal_status = Some(status.to_owned());
-                self.note_session_id(event.get("session_id"));
+                self.note_session_id(event.get("session_id"), emit);
                 if let Some(usage) = event.get("usage") {
                     // `usage` counts this run's tokens, but `total_cost_usd` is the session's:
                     // recorded on claude 2.1.340, a resumed run's total was the first run's cost
@@ -627,22 +631,44 @@ impl StreamDecoder {
             // `result` can still be resumed. Every other `system` subtype (hook progress), and
             // `rate_limit_event`, is harness bookkeeping, not agent activity.
             "system" if event.get("subtype").and_then(Value::as_str) == Some("init") => {
-                self.note_session_id(event.get("session_id"));
+                self.note_session_id(event.get("session_id"), emit);
             }
             _ => {}
         }
     }
 
-    /// Keep the backend's session id, if it is one [`is_valid_session_id`] accepts.
+    /// Keep the backend's session id: the **first** one the stream names, if
+    /// [`is_valid_session_id`] accepts it, and only while every later one agrees.
     ///
-    /// Anything else — empty, too long, a character outside `[A-Za-z0-9_-]` — is not kept and
-    /// does not replace an id already held: it will be handed back to the CLI as an argument.
-    fn note_session_id(&mut self, id: Option<&Value>) {
-        if let Some(id) = id.and_then(Value::as_str)
-            && is_valid_session_id(id)
-        {
-            self.activity.backend_session_id = Some(id.to_owned());
+    /// Fail closed, because it will be handed back to the CLI to resume a session. The first
+    /// authoritative event (`claude`'s `system/init`, `agy`'s `init`) comes from the CLI before
+    /// the agent has run anything; the worker controls stdout after that, and a tool can write
+    /// a `result` line of its own. So an id that is not a plain argument, or a later id that
+    /// differs from the one held, keeps **no** id for the rest of the stream, and says so once:
+    /// not resuming is safe, resuming the wrong session is not. An empty id (agy's "no
+    /// conversation") is no id, and neither sets nor contradicts one.
+    fn note_session_id(&mut self, id: Option<&Value>, emit: &mut impl FnMut(&str)) {
+        let Some(id) = id.and_then(Value::as_str).filter(|id| !id.is_empty()) else {
+            return;
+        };
+        if self.session_id_conflict {
+            return;
         }
+        let agrees = match self.activity.backend_session_id.as_deref() {
+            None => is_valid_session_id(id),
+            Some(held) => held == id,
+        };
+        if agrees {
+            self.activity.backend_session_id = Some(id.to_owned());
+            return;
+        }
+        self.session_id_conflict = true;
+        self.activity.backend_session_id = None;
+        emit(&format!(
+            "✗ {} reported more than one session id, or one that is not plain; none is kept, \
+             so this run will not be resumed",
+            self.kind.as_str()
+        ));
     }
 
     /// Record the backend's own reason for failing, bounded, and say so once in the log.
@@ -1159,31 +1185,70 @@ mod tests {
     }
 
     #[test]
+    fn a_second_different_session_id_drops_the_id_rather_than_replacing_it() {
+        // The worker controls stdout: a tool can write a `result` line of its own after the
+        // real one. Resuming the session it names would resume the wrong one; not resuming at
+        // all is safe. So a disagreement keeps no id.
+        for (kind, first, planted) in [
+            (
+                WorkerKind::Claude,
+                serde_json::json!({"type": "system", "subtype": "init", "session_id": "real-1"}),
+                serde_json::json!({"type": "result", "is_error": false, "session_id": "planted-2"}),
+            ),
+            (
+                WorkerKind::Agy,
+                serde_json::json!({"event": "init", "conversation_id": "real-1", "init": {}}),
+                serde_json::json!({"event": "result", "result": {"status": "SUCCESS",
+                    "conversation_id": "planted-2", "num_turns": 1}}),
+            ),
+        ] {
+            let stream = format!("{first}\n{planted}\n{first}\n");
+            let (lines, activity) = decode_all(kind, &stream);
+            assert_eq!(activity.backend_session_id, None, "{kind:?}");
+            assert!(
+                lines.iter().any(|l| l.contains("more than one session id")),
+                "{kind:?}: the mismatch is said: {lines:?}"
+            );
+        }
+        // Agreement is not a mismatch: the recorded sessions name one id on init and result.
+        let (_, activity) = decode_all(WorkerKind::Claude, CLAUDE_FIRST);
+        assert_eq!(activity.backend_session_id.as_deref(), Some(RECORDED_ID));
+    }
+
+    #[test]
     fn a_session_id_that_could_be_more_than_an_argument_is_not_kept() {
         // It will be handed back to the CLI as an argv value, so anything outside
-        // `[A-Za-z0-9_-]`, or longer than the cap, is refused rather than escaped — and does
-        // not replace a good id already held.
+        // `[A-Za-z0-9_-]`, or longer than the cap, is refused rather than escaped. After a good
+        // id it is a disagreement, so no id is kept at all (fail closed); alone, it is not kept
+        // either. An empty id is agy's "no conversation" and changes nothing.
         let long = "a".repeat(aftman_core::activity::MAX_SESSION_ID_CHARS + 1);
         for bad in [
             "--dangerously-skip-permissions",
             "a b",
             "../x",
             "x\ny",
-            "",
             long.as_str(),
         ] {
-            let stream = format!(
-                "{}\n{}\n",
-                serde_json::json!({"type": "system", "subtype": "init", "session_id": "good-1"}),
-                serde_json::json!({"type": "result", "is_error": false, "session_id": bad}),
-            );
+            let init = |id: &str| serde_json::json!({"type": "system", "subtype": "init", "session_id": id});
+            let result = |id: &str| serde_json::json!({"type": "result", "is_error": false, "session_id": id});
+            // After a good id.
+            let stream = format!("{}\n{}\n", init("good-1"), result(bad));
             let (_, activity) = decode_all(WorkerKind::Claude, &stream);
-            assert_eq!(
-                activity.backend_session_id.as_deref(),
-                Some("good-1"),
-                "{bad:?}"
-            );
+            assert_eq!(activity.backend_session_id, None, "{bad:?}");
+            // Alone, and before a good one: the first id is the one that counts.
+            let stream = format!("{}\n{}\n", init(bad), result("good-1"));
+            let (_, activity) = decode_all(WorkerKind::Claude, &stream);
+            assert_eq!(activity.backend_session_id, None, "{bad:?}");
         }
+        // An empty id is no id: it neither sets nor contradicts one.
+        let stream = format!(
+            "{}\n{}\n",
+            serde_json::json!({"type": "system", "subtype": "init", "session_id": "good-1"}),
+            serde_json::json!({"type": "result", "is_error": false, "session_id": ""}),
+        );
+        let (lines, activity) = decode_all(WorkerKind::Claude, &stream);
+        assert_eq!(activity.backend_session_id.as_deref(), Some("good-1"));
+        assert!(lines.is_empty(), "{lines:?}");
     }
 
     #[test]

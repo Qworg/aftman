@@ -138,7 +138,8 @@ pub struct StreamActivity {
     /// `session_id`, `agy`'s `conversation_id`. `pi` runs `--no-session`, so has none.
     ///
     /// Kept only when [`is_valid_session_id`] accepts it, because it is meant to be passed
-    /// back to the CLI as an argument. Supervisor bookkeeping, not evidence: it is **not**
+    /// back to the CLI as an argument; the decoder keeps the first one the stream names and
+    /// none at all if a later one disagrees (`docs/04-workers.md` §5). Supervisor bookkeeping, not evidence: it is **not**
     /// projected into anything a model sees. Defaulted, so a record written before the field
     /// existed decodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]

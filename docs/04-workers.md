@@ -286,9 +286,15 @@ rather than blocking. See §8.1 for the full posture mapping.
 
 **The backend session id** (`agy`'s `conversation_id`, `claude`'s `session_id`; `pi` runs
 `--no-session` and has none) is kept for a later `--resume-on-retry`, which will hand it back to the
-CLI as an argument. So it is kept only if it is 1–128 characters of `[A-Za-z0-9_-]` not starting with
-`-` (`activity::is_valid_session_id`); anything else is dropped, and never replaces an id already
-held. It is persisted on `WorkerRecord::activity` but is supervisor bookkeeping, not evidence: it is
+CLI as an argument, and it fails closed: not resuming is safe, resuming the wrong session is not.
+The id kept is the **first** the stream names — `claude`'s `system/init`, `agy`'s `init`, which
+the CLI writes before the agent has run anything — and only if it is 1–128 characters of
+`[A-Za-z0-9_-]` not starting with `-` (`activity::is_valid_session_id`). Every later id must
+agree with it (the `result` repeats it). The worker controls stdout once it runs, and a tool can
+write a `result` line of its own, so an id that is not plain, or a later id that differs, keeps
+**no** id for the rest of the stream, with one log line saying so
+(`✗ <backend> reported more than one session id …`); a planted id never replaces the real one.
+An empty id (agy's `"conversation_id": ""`, no conversation) is no id. It is persisted on `WorkerRecord::activity` but is supervisor bookkeeping, not evidence: it is
 **not** projected into `worker_activity` or the content digest, so no model sees it.
 
 The stdout schema of `stream-json` is verified against a recording

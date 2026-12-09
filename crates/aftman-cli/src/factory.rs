@@ -289,8 +289,8 @@ impl CliFactory {
         let (model, jev_budget) = self.build_model(params.simulate_model, &mut launch)?;
         crate::statedir::ensure(&self.data_dir)
             .map_err(|e| internal(format!("preparing the state directory: {e}")))?;
-        // `pi --mode rpc` has no recorded fixture: a live probe on this machine stands in for
-        // one, and without it the run is refused before anything starts.
+        // `pi --mode rpc` must be verified against the installed pi by a live probe on this
+        // machine, and without that the run is refused before anything starts.
         //
         // The executable checked is the one the worker's own environment finds — the
         // client's forwarded PATH, not this process's — and the run then starts it by that
@@ -854,7 +854,7 @@ mod tests {
 
     #[tokio::test]
     async fn steering_pi_is_refused_until_a_probe_has_verified_its_rpc_mode() {
-        // `pi --mode rpc` has no recorded fixture. With no probe record the run is refused
+        // `pi --mode rpc` is gated on a probe. With no probe record the run is refused
         // before the installed pi is even asked its version, so this never runs a real `pi`.
         let (dir, factory) = factory();
         let mut p = params(dir.path());

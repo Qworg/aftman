@@ -879,8 +879,9 @@ async fn rpc_turn(
 ///
 /// The `pi` probed is the one this shell's worker environment finds, which is the one a run
 /// started from this shell would execute; its absolute path is what is recorded.
-/// `pi --mode rpc` is the one launch shape with no recorded fixture, so this probe is what
-/// stands in for one, and it says so whichever way it goes.
+/// `pi --mode rpc` is the one launch shape a recording cannot vouch for on its own — a session
+/// depends on the installed pi settling and exiting when its input closes — so this probe is
+/// what unlocks it, and it says so whichever way it goes.
 async fn probe_pi_rpc(data_dir: &Path, problems: &mut bool) -> Result<(), CliError> {
     let spec = aftman_workers::backends::rpc_probe_spec();
     let name = "pi rpc";

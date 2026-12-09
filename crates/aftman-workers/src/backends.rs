@@ -604,8 +604,8 @@ pub fn probe_spec(kind: WorkerKind, mission: &str) -> Option<Result<CommandSpec,
 
 /// The `pi --mode rpc` session a live probe runs: the CLI's own defaults, as [`probe_spec`].
 ///
-/// The one launch shape with no recorded fixture, so a run may use it only after this probe
-/// has verified it on the machine (`docs/04-workers.md` §12).
+/// The one launch shape a run may use only after this probe has verified it against the
+/// installed pi (`docs/04-workers.md` §12).
 #[must_use]
 pub fn rpc_probe_spec() -> CommandSpec {
     pi_rpc(&BackendOptions {

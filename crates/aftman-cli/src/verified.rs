@@ -1,12 +1,14 @@
 //! Launch shapes a live probe has verified on this machine.
 //!
 //! A backend is trusted to speak the format aftman decodes when a recording of its real output
-//! is in `crates/aftman-workers/tests/fixtures/`. One launch shape has no recording yet:
-//! `pi --mode rpc`, which `--steer` selects. Until it does, that shape is **gated behind
-//! `aftman doctor --probe-workers`** (`docs/04-workers.md` §12): the probe runs one RPC turn
-//! against the installed `pi`, and only a turn that decodes, settles, and exits cleanly when its
-//! input closes is written down here, with the executable's path, its version and aftman's
-//! version.
+//! is in `crates/aftman-workers/tests/fixtures/`. One launch shape needs more than that:
+//! `pi --mode rpc`, which `--steer` selects. A supervised session depends on the installed `pi`
+//! settling and then exiting when its input closes, which a recording of one pi version
+//! (`pi/rpc-steer.jsonl`, pi 1.8.0) cannot vouch for on another machine. That shape is
+//! therefore **gated behind `aftman doctor --probe-workers`** (`docs/04-workers.md` §12): the
+//! probe runs one RPC turn against the installed `pi`, and only a turn that decodes, settles,
+//! and exits cleanly when its input closes is written down here, with the executable's path,
+//! its version and aftman's version.
 //!
 //! "The installed `pi`" is the file a run would execute: `pi` resolved against the **run's own
 //! worker environment** (the client's forwarded `PATH`, not the daemon's). A run is refused
@@ -33,7 +35,7 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most of a version line that is kept.
 const MAX_VERSION_CHARS: usize = 200;
 
-/// A launch shape with no recorded fixture, which a live probe can unlock.
+/// A launch shape a live probe must verify on this machine before a run may use it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shape {
     /// `pi --mode rpc`, selected by `--worker pi --steer`.
@@ -144,8 +146,8 @@ pub fn record(
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
     #[error(
-        "`--steer` drives `pi --mode rpc`, whose output has no recorded fixture, so aftman will \
-         not supervise it until a live probe has verified it on this machine. Run `aftman \
+        "`--steer` drives `pi --mode rpc`, which aftman will not supervise until a live probe \
+         has verified it against the pi on this machine. Run `aftman \
          doctor --probe-workers` (one trivial turn, at the agent's usual cost) from the shell \
          you start runs from, then retry. Without `--steer`, pi runs one-shot and needs no probe"
     )]

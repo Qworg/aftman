@@ -81,8 +81,9 @@ same `StreamDecoder` a supervised run uses, and reports whether the stream parse
 - `DRIFT: N line(s), M unparsed` — it produced output aftman cannot read. Same treatment as step 0.
 
 If `pi` is installed, the probe then runs one **`pi rpc`** turn: `pi --mode rpc`, the session
-`--steer` drives. It is the one launch shape with no recorded fixture, so this turn is what stands
-in for one. It passes only if the stream decodes, says `agent_settled` (not aborted), and the
+`--steer` drives. A recording of it exists (`pi/rpc-steer.jsonl`, pi 1.8.0), but a supervised
+session depends on the installed pi settling and exiting when its input closes, so this turn is
+what unlocks `--steer` on the machine. It passes only if the stream decodes, says `agent_settled` (not aborted), and the
 process exits 0 within 15 s of its input closing — what a supervised session depends on. A pass is
 written to `<state dir>/verified-streams.json` with the `pi` executable's absolute path, its
 version and the aftman version, and `run --steer` is refused unless the run's own `PATH` finds

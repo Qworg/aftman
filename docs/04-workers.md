@@ -617,7 +617,10 @@ interrupt → wait terminate_grace (5s) → kill process group
    Hand-written fixtures for a third-party CLI format are how parsers rot. (Doc 09 M8 sequences
    this work; the red line here is that a backend without a recorded fixture stays gated behind
    `aftman doctor --probe-workers`.)
-   *Gated today:* `pi --mode rpc`, the shape `--worker pi --steer` selects. `run` refuses it
+   *Gated today:* `pi --mode rpc`, the shape `--worker pi --steer` selects. It is recorded now
+   (`pi/rpc-steer.jsonl`, pi 1.8.0), and the gate stays: a supervised session depends on the
+   installed pi settling and then exiting when its input closes, which one recording cannot vouch
+   for on another machine or version. Lifting it is a separate decision. `run` refuses it
    (`invalid_config`, naming the probe) unless `<state dir>/verified-streams.json` records a probe
    turn by this aftman of **the executable this run would start** — `pi` resolved against the
    run's own worker environment, which is the client's forwarded `PATH`, not the daemon's — and

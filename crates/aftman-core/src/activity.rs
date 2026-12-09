@@ -49,6 +49,36 @@ impl StreamUsage {
 /// record without bound, which is the same reason the assistant prose is capped.
 pub const MAX_TOOL_CALLS: usize = 256;
 
+/// The most characters of a backend's own failure reason kept in
+/// [`StreamActivity::terminal_error`].
+///
+/// Enough for a provider's error sentence and a status code; not enough for the list of every
+/// model a CLI knows, which is what `agy` appends to an unknown-model error.
+pub const TERMINAL_ERROR_CHARS: usize = 500;
+
+/// Bound a backend's own failure reason for [`StreamActivity::terminal_error`].
+///
+/// Terminal control sequences are removed, every remaining run of whitespace (newlines and
+/// tabs included) becomes one space, and the result is capped at [`TERMINAL_ERROR_CHARS`]
+/// characters with a trailing `…` when it was cut. `None` when nothing is left.
+///
+/// One line, because the reason is also written to the readable log as a line of its own, and
+/// a newline in it would let the backend forge the next one.
+#[must_use]
+pub fn bound_terminal_error(text: &str) -> Option<String> {
+    let stripped = crate::ansi::strip_control(text);
+    let flat = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return None;
+    }
+    if flat.chars().count() <= TERMINAL_ERROR_CHARS {
+        return Some(flat);
+    }
+    let mut capped: String = flat.chars().take(TERMINAL_ERROR_CHARS - 1).collect();
+    capped.push('…');
+    Some(capped)
+}
+
 /// The summary of one agent stream.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StreamActivity {
@@ -67,6 +97,15 @@ pub struct StreamActivity {
     pub aborted: Option<bool>,
     /// The backend's own terminal status, where it reports one.
     pub terminal_status: Option<String>,
+    /// The backend's own reason for failing, where it gave one: `claude`'s `result.result`
+    /// when `is_error`, `agy`'s `result.error` (behind its `finished_reason`) when the status
+    /// is `ERROR`, `pi`'s `errorMessage` on an assistant message that stopped with `error`.
+    ///
+    /// The backend's claim, not a verdict. One line, no control characters, at most
+    /// [`TERMINAL_ERROR_CHARS`] characters: it reaches a model. Defaulted, so a record written
+    /// before the field existed decodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_error: Option<String>,
     /// Lines that did not parse. A stream that is *mostly* unparsed means the backend's
     /// format moved, which is worth surfacing rather than silently showing raw JSON.
     pub unparsed_lines: usize,
@@ -198,7 +237,39 @@ impl StreamActivity {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_TOOL_CALLS, StreamActivity, StreamUsage, ToolCall};
+    use super::{
+        MAX_TOOL_CALLS, StreamActivity, StreamUsage, TERMINAL_ERROR_CHARS, ToolCall,
+        bound_terminal_error,
+    };
+
+    #[test]
+    fn a_terminal_error_is_one_bounded_line_without_controls() {
+        assert_eq!(
+            bound_terminal_error("\u{1b}[31mmodel x\u{1b}[0m not found\nAvailable:\n\t a\r\n b"),
+            Some("model x not found Available: a b".to_owned())
+        );
+        assert_eq!(bound_terminal_error(" \n\t "), None);
+        let long = bound_terminal_error(&"x".repeat(TERMINAL_ERROR_CHARS * 3)).unwrap_or_default();
+        assert_eq!(long.chars().count(), TERMINAL_ERROR_CHARS);
+        assert!(long.ends_with('…'), "a cut reason says it was cut");
+        let exact = "y".repeat(TERMINAL_ERROR_CHARS);
+        assert_eq!(bound_terminal_error(&exact), Some(exact));
+    }
+
+    #[test]
+    fn a_record_from_before_the_terminal_error_still_decodes() -> Result<(), serde_json::Error> {
+        // A persisted `WorkerRecord::activity` written by an earlier aftman has no such key.
+        let old = r#"{"assistant_text":"done","assistant_text_truncated":false,
+            "tool_calls":[],"tool_call_count":0,"failed_tool_count":0,"usage":null,
+            "aborted":null,"terminal_status":"success","unparsed_lines":0,"lines":3}"#;
+        let activity: StreamActivity = serde_json::from_str(old)?;
+        assert_eq!(activity.terminal_error, None);
+        assert_eq!(activity.terminal_status.as_deref(), Some("success"));
+        // And one without a reason writes no key, so the record reads as it did before.
+        let written = serde_json::to_string(&activity)?;
+        assert!(!written.contains("terminal_error"), "{written}");
+        Ok(())
+    }
 
     #[test]
     fn tool_calls_are_counted_and_deduplicated_by_name() {

@@ -87,11 +87,23 @@ pi --print --mode json --no-session -- <mission>
   summary for the other and reports a busy worker as quiet — a failure that looks like good news,
   which is why it is checked against recorded output rather than `--help` (§12 item 6).
 - The decoded summary is recorded on the worker (`WorkerRecord::activity`) and reaches the model as
-  `worker_activity`: tool-call and failure counts, the distinct tool names, tokens, cost, and the
-  backend's own terminal status. The **counts** are what make a loop visible — a worker repeating one
-  tool with identical results changes the count and nothing else — and they keep counting past the
-  retention cap, because a long failing run is exactly the one whose count matters. The summary is
-  published while the worker is still running, so a loop can be judged before the worker exits.
+  `worker_activity`: tool-call and failure counts, the distinct tool names, tokens, cost, the
+  backend's own terminal status, and its own reason for failing (`terminal_error`, below). The
+  **counts** are what make a loop visible — a worker repeating one tool with identical results
+  changes the count and nothing else — and they keep counting past the retention cap, because a
+  long failing run is exactly the one whose count matters. The summary is published while the
+  worker is still running, so a loop can be judged before the worker exits.
+- **The backend's own failure reason** is kept as `StreamActivity::terminal_error`, from every
+  structured backend: `claude`'s `result.result` when `is_error` (and the text of the synthetic
+  assistant message carrying an API error, which is the harness speaking and is *not* taken as
+  prose); `agy`'s `result.error` when `result.status` is `ERROR`, behind its `finished_reason`
+  (`print_timeout: …`) unless that says only `error`; and `pi`'s `errorMessage` on an assistant
+  message that stopped with `stopReason: "error"` (seen live as a provider's 429; no recording, so
+  its test derives the line from a recorded `message_end`). A later `pi` assistant message that
+  stopped otherwise clears it: pi retried, and the error was not the last word. It is the
+  backend's claim, bounded like any model-reachable text — control sequences removed, flattened to
+  one line, at most 500 characters (`activity::TERMINAL_ERROR_CHARS`), and bounded again where
+  the observation projects it — and is logged once as `✗ <backend> failed: <reason>`.
 - `--mode json` reserves stdout for protocol records, so anything not JSON on stdout is a
   diagnostic and is logged, not parsed.
 

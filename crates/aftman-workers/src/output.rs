@@ -12,7 +12,7 @@
 //! See `crates/aftman-workers/tests/fixtures/` for the recordings and
 //! `docs/04-workers.md` §12 for why they exist.
 
-use aftman_core::activity::{StreamActivity, StreamUsage, ToolCall};
+use aftman_core::activity::{StreamActivity, StreamUsage, ToolCall, bound_terminal_error};
 use aftman_core::job::WorkerKind;
 use serde_json::Value;
 
@@ -271,6 +271,24 @@ impl StreamDecoder {
                 if let Some(usage) = message.and_then(|m| m.get("usage")) {
                     self.absorb_pi_usage(usage);
                 }
+                // An assistant message that stopped on `error` is pi's own failure, with its
+                // reason in `errorMessage` (seen live as a provider's 429). A later assistant
+                // message that stopped otherwise means pi carried on — a retry — so the error
+                // was not the last word, and is no longer the terminal one.
+                if let Some(message) = message
+                    && message.get("role").and_then(Value::as_str) == Some("assistant")
+                    && let Some(stop) = message.get("stopReason").and_then(Value::as_str)
+                {
+                    if stop == "error" {
+                        let reason = message
+                            .get("errorMessage")
+                            .and_then(Value::as_str)
+                            .unwrap_or("pi stopped on an error without a message");
+                        self.note_terminal_error(reason, emit);
+                    } else {
+                        self.activity.terminal_error = None;
+                    }
+                }
             }
             "agent_settled" => {
                 self.activity.aborted = event.get("aborted").and_then(Value::as_bool);
@@ -374,10 +392,29 @@ impl StreamDecoder {
                 let Some(result) = event.get("result") else {
                     return;
                 };
-                self.activity.terminal_status = result
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
+                let status = result.get("status").and_then(Value::as_str);
+                self.activity.terminal_status = status.map(ToOwned::to_owned);
+                if status == Some("ERROR") {
+                    // `error` is agy's sentence; `finished_reason` is its word for the kind of
+                    // failure (`print_timeout`), kept in front of it unless it says no more
+                    // than `error`.
+                    let error = result
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .filter(|e| !e.trim().is_empty());
+                    let finished = result
+                        .get("finished_reason")
+                        .and_then(Value::as_str)
+                        .filter(|r| !r.trim().is_empty() && *r != "error");
+                    let reason = match (finished, error) {
+                        (Some(finished), Some(error)) => Some(format!("{finished}: {error}")),
+                        (Some(only), None) | (None, Some(only)) => Some(only.to_owned()),
+                        (None, None) => None,
+                    };
+                    if let Some(reason) = reason {
+                        self.note_terminal_error(&reason, emit);
+                    }
+                }
                 if let Some(response) = result.get("response").and_then(Value::as_str) {
                     // The result repeats the final response; only use it if no deltas
                     // arrived, so the prose is not duplicated.
@@ -404,6 +441,23 @@ impl StreamDecoder {
                 let Some(message) = event.get("message") else {
                     return;
                 };
+                // An API error is delivered as an assistant message the harness wrote
+                // (`"model":"<synthetic>"`, `is_api_error_message`), not as anything the agent
+                // said. Taken as prose, a run that never reached a model read as one that
+                // spoke — and as working, to the probe.
+                if event.get("is_api_error_message").and_then(Value::as_bool) == Some(true) {
+                    let text = claude_text(message);
+                    let reason = if text.trim().is_empty() {
+                        event
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("claude reported an API error")
+                    } else {
+                        text.as_str()
+                    };
+                    self.note_terminal_error(reason, emit);
+                    return;
+                }
                 if let Some(usage) = message.get("usage") {
                     // Claude reports cumulative-input per turn, not a run total, so the
                     // last turn's counts are kept rather than summed.
@@ -486,7 +540,15 @@ impl StreamDecoder {
                         cost_usd: event.get("total_cost_usd").and_then(Value::as_f64),
                     });
                 }
-                if let Some(result) = event.get("result").and_then(Value::as_str)
+                let result = event.get("result").and_then(Value::as_str);
+                if is_error {
+                    // On a failure `result` is claude's reason, not the agent's answer.
+                    let reason = result
+                        .filter(|r| !r.trim().is_empty())
+                        .or_else(|| event.get("terminal_reason").and_then(Value::as_str))
+                        .unwrap_or("claude reported an error without a reason");
+                    self.note_terminal_error(reason, emit);
+                } else if let Some(result) = result
                     && self.activity.assistant_text.trim().is_empty()
                 {
                     self.append_assistant(result, emit);
@@ -495,6 +557,21 @@ impl StreamDecoder {
             // `system` and `rate_limit_event` are harness bookkeeping, not agent activity.
             _ => {}
         }
+    }
+
+    /// Record the backend's own reason for failing, bounded, and say so once in the log.
+    ///
+    /// A reason identical to the one already held is not logged again: `claude` states the
+    /// same API error in a synthetic assistant message and again in its `result`.
+    fn note_terminal_error(&mut self, reason: &str, emit: &mut impl FnMut(&str)) {
+        let Some(reason) = bound_terminal_error(reason) else {
+            return;
+        };
+        if self.activity.terminal_error.as_deref() == Some(reason.as_str()) {
+            return;
+        }
+        emit(&format!("✗ {} failed: {reason}", self.kind.as_str()));
+        self.activity.terminal_error = Some(reason);
     }
 
     /// Append assistant prose.
@@ -530,6 +607,22 @@ impl StreamDecoder {
     }
 }
 
+/// The text blocks of a `claude` message, joined.
+fn claude_text(message: &Value) -> String {
+    message
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default()
+}
+
 /// Decode a whole recorded stream, for tests and for replaying a fixture.
 #[must_use]
 pub fn decode_all(kind: WorkerKind, stream: &str) -> (Vec<String>, StreamActivity) {
@@ -543,7 +636,7 @@ pub fn decode_all(kind: WorkerKind, stream: &str) -> (Vec<String>, StreamActivit
 #[cfg(test)]
 mod tests {
     use super::{ASSISTANT_TEXT_CAP, SessionEnd, StreamDecoder, decode_all};
-    use aftman_core::activity::MAX_TOOL_CALLS;
+    use aftman_core::activity::{MAX_TOOL_CALLS, TERMINAL_ERROR_CHARS};
     use aftman_core::job::WorkerKind;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -572,6 +665,10 @@ mod tests {
     /// `claude --model no-such-model`: exit 1, and a `result` that says `"subtype":"success"`
     /// and `"is_error":true` at once.
     const CLAUDE_FAILED: &str = include_str!("../tests/fixtures/claude/failed-bad-model.jsonl");
+    /// `agy --model no-such-model`: exit 1, a lone `result` with status `ERROR`.
+    const AGY_BAD_MODEL: &str = include_str!("../tests/fixtures/agy/failed-bad-model.jsonl");
+    /// `agy --print-timeout 5s` on a slow job: exit 3, `finished_reason: "print_timeout"`.
+    const AGY_TIMEOUT: &str = include_str!("../tests/fixtures/agy/failed-print-timeout.jsonl");
 
     /// No line of the readable log may carry a terminal escape or raw JSON envelope.
     fn assert_readable(lines: &[String]) {
@@ -762,6 +859,88 @@ mod tests {
         assert_eq!(activity.terminal_status, None);
     }
 
+    /// A pi turn that failed inside the stream. **Not a recording**: no such run was
+    /// captured. It is the last `message_end` of the recorded pi 1.8.0 run with pi's own
+    /// error fields set — `stopReason: "error"` and `errorMessage`, the names pi uses, seen
+    /// live on a provider's 429 — and its content and usage emptied, as on that failure.
+    fn pi_error_message_end(reason: &str) -> Result<String, Box<dyn std::error::Error>> {
+        let recorded = PI_18
+            .lines()
+            .rev()
+            .find(|l| {
+                l.contains("\"type\":\"message_end\"") && l.contains("\"role\":\"assistant\"")
+            })
+            .ok_or("the recording has an assistant message_end")?;
+        let mut event: serde_json::Value = serde_json::from_str(recorded)?;
+        let message = event
+            .get_mut("message")
+            .and_then(serde_json::Value::as_object_mut)
+            .ok_or("message_end carries a message")?;
+        assert_eq!(message.get("stopReason"), Some(&serde_json::json!("stop")));
+        message.insert("stopReason".into(), serde_json::json!("error"));
+        message.insert("errorMessage".into(), serde_json::json!(reason));
+        message.insert("content".into(), serde_json::json!([]));
+        Ok(format!("{event}\n"))
+    }
+
+    #[test]
+    fn a_pi_message_that_stopped_on_an_error_carries_pi_s_reason() -> TestResult {
+        let reason = "429 You have reached your usage limit.\nTry again in 5h.";
+        let (lines, activity) = decode_all(WorkerKind::Pi, &pi_error_message_end(reason)?);
+        assert_eq!(
+            activity.terminal_error.as_deref(),
+            Some("429 You have reached your usage limit. Try again in 5h.")
+        );
+        assert_eq!(
+            lines,
+            vec!["✗ pi failed: 429 You have reached your usage limit. Try again in 5h."]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_pi_error_followed_by_a_completed_message_is_not_terminal() -> TestResult {
+        // pi retries after a failed request; a message that then stopped normally means the
+        // error was not the run's last word.
+        let last_ok = PI_18
+            .lines()
+            .rev()
+            .find(|l| {
+                l.contains("\"type\":\"message_end\"") && l.contains("\"role\":\"assistant\"")
+            })
+            .ok_or("the recording has an assistant message_end")?;
+        let stream = format!("{}{last_ok}\n", pi_error_message_end("429 busy")?);
+        let (lines, activity) = decode_all(WorkerKind::Pi, &stream);
+        assert_eq!(activity.terminal_error, None);
+        assert!(
+            lines.iter().any(|l| l == "✗ pi failed: 429 busy"),
+            "the log keeps that it happened: {lines:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_successful_recording_has_no_terminal_error() {
+        for (kind, text) in [
+            (WorkerKind::Pi, PI),
+            (WorkerKind::Pi, PI_18),
+            (WorkerKind::Pi, PI_RPC),
+            (WorkerKind::Agy, AGY),
+            (WorkerKind::Agy, AGY_FIRST),
+            (WorkerKind::Agy, AGY_RESUMED),
+            (WorkerKind::Claude, CLAUDE),
+            (WorkerKind::Claude, CLAUDE_FIRST),
+            (WorkerKind::Claude, CLAUDE_RESUMED),
+        ] {
+            let (lines, activity) = decode_all(kind, text);
+            assert_eq!(activity.terminal_error, None, "{kind:?}");
+            assert!(
+                !lines.iter().any(|l| l.starts_with("✗ ")),
+                "{kind:?}: {lines:?}"
+            );
+        }
+    }
+
     #[test]
     fn only_pi_ever_settles() {
         for (kind, text) in [(WorkerKind::Agy, AGY), (WorkerKind::Claude, CLAUDE)] {
@@ -824,6 +1003,44 @@ mod tests {
         assert_readable(&lines);
     }
 
+    #[test]
+    fn a_failed_agy_run_carries_agy_s_reason_bounded_to_one_line() {
+        let (lines, activity) = decode_all(WorkerKind::Agy, AGY_BAD_MODEL);
+        assert_eq!(activity.terminal_status.as_deref(), Some("ERROR"));
+        let reason = activity.terminal_error.as_deref().unwrap_or_default();
+        // `finished_reason` is just "error" here, so it adds nothing in front.
+        assert!(
+            reason.starts_with("invalid model selection (--model \"no-such-model\""),
+            "{reason:?}"
+        );
+        // agy appends every model it knows on lines of their own; the reason is one line.
+        assert!(!reason.contains('\n'), "{reason:?}");
+        assert!(reason.chars().count() <= TERMINAL_ERROR_CHARS);
+        assert_eq!(activity.assistant_text, "");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == &format!("✗ agy failed: {reason}")),
+            "{lines:?}"
+        );
+        assert_readable(&lines);
+    }
+
+    #[test]
+    fn an_agy_print_timeout_keeps_its_finished_reason_visible() {
+        let (lines, activity) = decode_all(WorkerKind::Agy, AGY_TIMEOUT);
+        assert_eq!(activity.terminal_status.as_deref(), Some("ERROR"));
+        assert_eq!(
+            activity.terminal_error.as_deref(),
+            Some(
+                "print_timeout: print timeout after 5s with the turn still in progress; the \
+                 response is partial"
+            )
+        );
+        assert_eq!(activity.unparsed_lines, 0);
+        assert_readable(&lines);
+    }
+
     // ---- claude ------------------------------------------------------------
 
     #[test]
@@ -843,6 +1060,25 @@ mod tests {
             "{\"type\":\"result\",\"subtype\":\"error_max_turns\",\"is_error\":true}\n",
         );
         assert_eq!(activity.terminal_status.as_deref(), Some("error_max_turns"));
+    }
+
+    #[test]
+    fn a_failed_claude_run_carries_claude_s_reason_not_prose() {
+        let (lines, activity) = decode_all(WorkerKind::Claude, CLAUDE_FAILED);
+        let reason = activity.terminal_error.as_deref().unwrap_or_default();
+        assert!(
+            reason.starts_with("There's an issue with the selected model (no-such-model)."),
+            "{reason:?}"
+        );
+        // The harness's synthetic message is not the agent speaking, and neither is a failed
+        // result's text: the run said nothing, which is what the probe must be able to see.
+        assert_eq!(activity.assistant_text, "", "{activity:?}");
+        assert!(activity.produced_nothing());
+        // Stated twice in the stream, logged once.
+        let failures: Vec<&String> = lines.iter().filter(|l| l.starts_with("✗ ")).collect();
+        assert_eq!(failures.len(), 1, "{lines:?}");
+        assert_eq!(failures[0], &format!("✗ claude failed: {reason}"));
+        assert_readable(&lines);
     }
 
     #[test]

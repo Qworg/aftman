@@ -117,7 +117,7 @@ impl StreamDecoder {
     }
 
     /// The ids of extension dialogs to cancel since the last call (`crate::rpc`).
-    pub fn take_dialogs(&mut self) -> Vec<String> {
+    pub fn take_dialogs(&mut self) -> Vec<crate::rpc::Dialog> {
         self.rpc.take_dialogs()
     }
 

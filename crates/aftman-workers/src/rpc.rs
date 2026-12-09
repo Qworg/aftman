@@ -64,12 +64,45 @@ const MAX_ID_CHARS: usize = 128;
 /// The most of a dialog's title that reaches the log.
 const TITLE_CHARS: usize = 120;
 
+/// An extension dialog to cancel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dialog {
+    /// pi's id for it, to echo back.
+    pub id: String,
+    /// `select`, `confirm`, `input` or `editor`.
+    pub method: String,
+    /// Its title, as one bounded line.
+    pub title: String,
+}
+
+impl Dialog {
+    /// The log line once the cancellation has been written. Not before: the worker's output
+    /// is evidence a model reads, and it must not state an action that did not happen.
+    #[must_use]
+    pub fn cancelled_line(&self) -> String {
+        format!(
+            "⚠ an extension asked to {} \"{}\"; no one is attached to answer, so aftman \
+             cancelled it",
+            self.method, self.title
+        )
+    }
+
+    /// The log line when the cancellation could not be written.
+    #[must_use]
+    pub fn unanswered_line(&self, why: &str) -> String {
+        format!(
+            "⚠ an extension asked to {} \"{}\"; it could not be answered: {why}",
+            self.method, self.title
+        )
+    }
+}
+
 /// What the decoder has seen of the RPC protocol that needs acting on.
 #[derive(Debug, Default)]
 pub struct RpcTracker {
-    /// Dialog ids waiting to be cancelled, drained by the pump. Never more than
+    /// Dialogs waiting to be cancelled, drained by the pump. Never more than
     /// [`MAX_DIALOG_ANSWERS`] over a session.
-    dialogs: Vec<String>,
+    dialogs: Vec<Dialog>,
     /// Dialog requests seen, answered or not.
     dialogs_seen: usize,
     /// Answers to steers, by id, drained by the pump.
@@ -137,7 +170,9 @@ impl RpcTracker {
         std::mem::take(&mut self.steer_answers)
     }
 
-    /// An `extension_ui_request`. Returns the line to log, if the request is a dialog.
+    /// An `extension_ui_request`. A dialog that can be answered is queued, and its line is
+    /// logged by whoever answers it ([`Dialog::cancelled_line`]); this returns a line only
+    /// for a dialog that will not be answered at all.
     pub fn extension_ui_request(&mut self, event: &Value) -> Option<String> {
         let method = event.get("method").and_then(Value::as_str)?;
         if !DIALOG_METHODS.contains(&method) {
@@ -169,15 +204,16 @@ impl RpcTracker {
                  answered"
             ));
         };
-        self.dialogs.push(id.to_owned());
-        Some(format!(
-            "⚠ an extension asked to {method} \"{title}\"; no one is attached to answer, so \
-             aftman cancelled it"
-        ))
+        self.dialogs.push(Dialog {
+            id: id.to_owned(),
+            method: method.to_owned(),
+            title,
+        });
+        None
     }
 
     /// The dialogs to cancel, oldest first.
-    pub fn take_dialogs(&mut self) -> Vec<String> {
+    pub fn take_dialogs(&mut self) -> Vec<Dialog> {
         std::mem::take(&mut self.dialogs)
     }
 }
@@ -207,7 +243,7 @@ fn bounded_line(text: &str, chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_DIALOG_ANSWERS, SteerVerdict, cancel_dialog};
+    use super::{Dialog, MAX_DIALOG_ANSWERS, SteerVerdict, cancel_dialog};
     use crate::output::StreamDecoder;
     use aftman_core::job::WorkerKind;
 
@@ -219,7 +255,7 @@ mod tests {
         )
     }
 
-    fn decode(stream: &str) -> (Vec<String>, Vec<String>) {
+    fn decode(stream: &str) -> (Vec<String>, Vec<Dialog>) {
         let mut decoder = StreamDecoder::new(WorkerKind::Pi);
         let mut lines = Vec::new();
         decoder.push(stream, &mut |line| lines.push(line.to_owned()));
@@ -242,14 +278,15 @@ mod tests {
         .map(|line| line + "\n")
         .concat();
         let (lines, dialogs) = decode(&stream);
-        assert_eq!(dialogs, vec!["a", "b", "c", "d"]);
-        assert_eq!(
-            lines.len(),
-            4,
-            "one line per dialog, none otherwise: {lines:?}"
-        );
-        assert!(lines[1].contains("confirm \"Allow?\""), "{lines:?}");
-        assert!(lines[1].contains("cancelled"), "{lines:?}");
+        let ids: Vec<&str> = dialogs.iter().map(|dialog| dialog.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "b", "c", "d"]);
+        // The line is written by whoever answers, once it has: nothing at decode.
+        assert!(lines.is_empty(), "{lines:?}");
+        let line = dialogs[1].cancelled_line();
+        assert!(line.contains("confirm \"Allow?\""), "{line}");
+        assert!(line.contains("cancelled"), "{line}");
+        let line = dialogs[1].unanswered_line("the session's input is closed");
+        assert!(!line.contains("cancelled"), "{line}");
     }
 
     #[test]
@@ -308,12 +345,8 @@ mod tests {
             .collect();
         let (lines, dialogs) = decode(&stream);
         assert_eq!(dialogs.len(), MAX_DIALOG_ANSWERS);
-        assert_eq!(
-            lines.len(),
-            MAX_DIALOG_ANSWERS + 1,
-            "and one line to say so"
-        );
-        assert!(lines[MAX_DIALOG_ANSWERS].contains("no longer answers"));
+        assert_eq!(lines.len(), 1, "one line to say so: {lines:?}");
+        assert!(lines[0].contains("no longer answers"));
     }
 
     #[test]
@@ -337,13 +370,14 @@ mod tests {
         let event = serde_json::json!({
             "type": "extension_ui_request", "id": "a", "method": "select", "title": title
         });
-        let (lines, _) = decode(&format!("{event}\n"));
-        assert_eq!(lines.len(), 1);
-        assert!(
-            !lines[0].contains('\n') && !lines[0].contains('\u{1b}'),
-            "{lines:?}"
-        );
-        assert!(lines[0].chars().count() < 400, "{lines:?}");
+        let (_, dialogs) = decode(&format!("{event}\n"));
+        let line = dialogs
+            .first()
+            .map(Dialog::cancelled_line)
+            .unwrap_or_default();
+        assert!(!line.is_empty());
+        assert!(!line.contains('\n') && !line.contains('\u{1b}'), "{line:?}");
+        assert!(line.chars().count() < 400, "{line:?}");
     }
 
     #[test]

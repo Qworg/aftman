@@ -62,7 +62,7 @@ struct SessionChannels {
     /// The agent has no more work (`agent_settled`, or a refused mission).
     end: tokio::sync::oneshot::Sender<crate::output::SessionEnd>,
     /// Extension dialogs to cancel (`crate::rpc`).
-    dialogs: mpsc::Sender<String>,
+    dialogs: mpsc::Sender<crate::rpc::Dialog>,
     /// pi's answers to steers, for `steer` to wait on.
     steers: std::sync::Arc<SteerLedger>,
 }
@@ -579,13 +579,27 @@ impl SubprocessWorker {
 
     /// Dismiss an extension dialog with pi's documented cancellation (`crate::rpc`). The
     /// worker's output already says it was asked and cancelled.
-    async fn cancel_dialog(&self, id: &str) {
-        match self.write_stdin(&crate::rpc::cancel_dialog(id)).await {
-            Ok(()) => tracing::info!(dialog = id, "cancelled an extension dialog"),
-            Err(error) => {
-                tracing::debug!(dialog = id, %error, "could not cancel an extension dialog");
+    ///
+    /// The worker's output says what happened only once it has: it is evidence a model reads.
+    async fn cancel_dialog(
+        &self,
+        dialog: &crate::rpc::Dialog,
+        output: &Mutex<aftman_core::log::BoundedLog>,
+    ) {
+        let line = match self
+            .write_stdin(&crate::rpc::cancel_dialog(&dialog.id))
+            .await
+        {
+            Ok(()) => {
+                tracing::info!(dialog = dialog.id, "cancelled an extension dialog");
+                dialog.cancelled_line()
             }
-        }
+            Err(WorkerError::SteeringUnsupported) => {
+                dialog.unanswered_line("the session's input is closed")
+            }
+            Err(error) => dialog.unanswered_line(&error.to_string()),
+        };
+        note(output, &line);
     }
 
     /// Close the worker's input: for a `pi --mode rpc` session, the request to shut down.
@@ -714,12 +728,21 @@ async fn pump(
                 // settle was asked first. The decoder bounds how many there can be, and the
                 // channel holds that many, so nothing waits here.
                 if let Some(decoder) = decoder.as_mut() {
-                    for id in decoder.take_dialogs() {
-                        if let Some(dialogs) = dialogs.as_ref()
-                            && dialogs.try_send(id).is_err()
-                        {
-                            tracing::debug!(
-                                "an extension dialog could not be queued for an answer"
+                    for dialog in decoder.take_dialogs() {
+                        let queued = match dialogs.as_ref() {
+                            Some(dialogs) => {
+                                dialogs.try_send(dialog).map_err(|error| match error {
+                                    mpsc::error::TrySendError::Full(dialog)
+                                    | mpsc::error::TrySendError::Closed(dialog) => dialog,
+                                })
+                            }
+                            None => Err(dialog),
+                        };
+                        // Not queued: nothing will answer it, and the log says so.
+                        if let Err(dialog) = queued {
+                            note(
+                                &output,
+                                &dialog.unanswered_line("this session has no input channel open"),
                             );
                         }
                     }
@@ -784,6 +807,15 @@ async fn pump(
             log.push(Stream::Stdout, "\n");
         });
     }
+}
+
+/// Add one line of aftman's own to a worker's output.
+fn note(output: &Mutex<aftman_core::log::BoundedLog>, line: &str) {
+    let mut log = output
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    log.push(Stream::Stdout, line);
+    log.push(Stream::Stdout, "\n");
 }
 
 /// The complete part of a chunk, carrying an incomplete trailing UTF-8 sequence forward.
@@ -914,7 +946,9 @@ impl Worker for SubprocessWorker {
                     tokio::select! {
                         biased;
                         status = &mut exit => return status,
-                        Some(id) = dialogs.recv() => self.cancel_dialog(&id).await,
+                        Some(dialog) = dialogs.recv() => {
+                            self.cancel_dialog(&dialog, &ctx.output).await;
+                        }
                         end = &mut *receiver => break end,
                     }
                 };
@@ -926,8 +960,18 @@ impl Worker for SubprocessWorker {
                     self.close_stdin().await;
                     // Bounded: the agent has said it will not continue, so a shutdown that
                     // hangs is not worth `worker_timeout`.
-                    if let Ok(status) = tokio::time::timeout(self.close_grace, &mut exit).await {
-                        return status;
+                    // A dialog asked meanwhile cannot be answered any more: its attempt says so.
+                    let deadline = tokio::time::sleep(self.close_grace);
+                    tokio::pin!(deadline);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            status = &mut exit => return status,
+                            Some(dialog) = dialogs.recv() => {
+                                self.cancel_dialog(&dialog, &ctx.output).await;
+                            }
+                            () = &mut deadline => break,
+                        }
                     }
                     tracing::warn!(
                         pgid,
@@ -1004,6 +1048,15 @@ impl Worker for SubprocessWorker {
             }
         });
         let _ = tokio::time::timeout(DRAIN_GRACE, &mut drain).await;
+        // Dialogs asked after the last chance to answer them: the log says they were not.
+        if let Some(dialogs) = dialog_receiver.as_mut() {
+            while let Ok(dialog) = dialogs.try_recv() {
+                note(
+                    &ctx.output,
+                    &dialog.unanswered_line("the session had already ended"),
+                );
+            }
+        }
         // A session that printed its refusal and then exited by itself can win the race above
         // before the refusal was read. The stream has been drained now, so look again: a
         // mission pi refused is never `Completed`, however the process ended.
@@ -1568,6 +1621,33 @@ while read -r extra; do :; done"#
                 other => return Err(format!("expected a rejection, got {other:?}: {text}").into()),
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_dialog_after_the_input_closed_is_not_logged_as_cancelled() -> TestResult {
+        // Review finding F3. The log said "aftman cancelled it" when the dialog was decoded,
+        // but a dialog that arrives once the input is closed is never answered. The worker's
+        // output is evidence a model reads: it must not state an action that did not happen.
+        let mut session = spec(concat!(
+            "read -r prompt; ",
+            "printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'; ",
+            "trap '' INT TERM HUP; sleep 0.3; ",
+            "printf '%s\\n' '{\"type\":\"extension_ui_request\",\"id\":\"late\",\"method\":\"confirm\",\"title\":\"Keep going?\"}'; ",
+            "sleep 30"
+        ));
+        session.steer = SteerProtocol::PiRpc;
+        let worker =
+            SubprocessWorker::new(WorkerKind::Pi, session).with_close_grace(Duration::from_secs(1));
+        let (outcome, text) =
+            drive_quiet(&worker, ctx(fresh_log(), Duration::from_secs(10))).await?;
+        assert_eq!(outcome, WorkerOutcome::Completed, "{text}");
+        assert!(
+            text.contains("Keep going?"),
+            "the dialog is still recorded: {text}"
+        );
+        assert!(!text.contains("cancelled it"), "{text}");
+        assert!(text.contains("could not be answered"), "{text}");
         Ok(())
     }
 

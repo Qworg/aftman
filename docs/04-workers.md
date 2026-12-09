@@ -198,7 +198,10 @@ run until `worker_timeout`. Each dialog is answered with pi's documented cancell
 which the extension receives as `undefined` (`select`/`input`/`editor`) or `false`
 (`confirm`). The worker's output gets a line naming the method and the title (one line,
 bounded) and saying aftman cancelled it, so a person reading the log and a model judging the
-worker both see that the agent was refused something it asked for. Fire-and-forget requests
+worker both see that the agent was refused something it asked for. The line is written only
+once the cancellation has been: a dialog that arrives after the input was closed (after the
+settle, or an abort) or after the session ended gets *"it could not be answered: …"* instead,
+because the output is evidence and must not state an action that did not happen. Fire-and-forget requests
 get no answer and no line. Bounded: at most 32 dialogs per session are answered
 (`rpc::MAX_DIALOG_ANSWERS`); past that one line says so and the rest are left — a dialog with
 a `timeout` resolves itself, one without stalls until `worker_timeout`. An id that is not a

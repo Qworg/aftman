@@ -733,7 +733,8 @@ enum RpcConclusion {
     NeverSettled,
     /// Settled with `aborted: true`: the turn did not complete.
     Aborted,
-    /// Settled, but kept running after its input closed: a run would not end.
+    /// Settled, but kept running after its input closed: its orderly shutdown is broken, and a
+    /// run would end only by killing it after the close grace.
     DidNotExit,
     /// Settled and exited, but not with 0: every run would be recorded `Failed`.
     ExitedWith(Option<i32>),
@@ -966,11 +967,7 @@ async fn probe_pi_rpc(data_dir: &Path, problems: &mut bool) -> Result<(), CliErr
             outln!("             the turn settled as aborted; {locked}")?;
         }
         RpcConclusion::DidNotExit => {
-            outln!(
-                "             settled, but still running {}s after its input closed, so a run \
-                 would not end; {locked}",
-                RPC_CLOSE_GRACE.as_secs()
-            )?;
+            outln!("             {}", did_not_exit_reason(locked))?;
         }
         RpcConclusion::ExitedWith(code) => {
             outln!(
@@ -987,6 +984,21 @@ async fn probe_pi_rpc(data_dir: &Path, problems: &mut bool) -> Result<(), CliErr
         }
     }
     Ok(())
+}
+
+/// Why a session that settled but did not exit when its input closed is not verified.
+///
+/// A run does end such a session — it kills the group after the close grace and records the
+/// worker completed (`docs/04-workers.md` §3.2) — so the reason is not that a run would hang;
+/// it is that this pi's orderly shutdown is broken, and every `--steer` run would end by a kill.
+fn did_not_exit_reason(locked: &str) -> String {
+    format!(
+        "settled, but still running {}s after its input closed: pi's orderly shutdown did not \
+         work, and every run would have its process group ended {}s after the agent settled \
+         instead of exiting; {locked}",
+        RPC_CLOSE_GRACE.as_secs(),
+        aftman_workers::subprocess::DEFAULT_CLOSE_GRACE.as_secs()
+    )
 }
 
 /// Up to three non-empty lines of a CLI's stderr, bounded, for a one-line explanation.
@@ -1198,10 +1210,28 @@ mod tests {
 
     #[tokio::test]
     async fn an_rpc_session_that_ignores_its_closed_input_is_not_verified() -> TestResult {
-        // A run would close stdin at agent_settled and then wait for an exit that never comes.
+        // A run would close stdin at agent_settled and get no exit: it would have to kill it.
         let turn = fake_session(&format!("{SETTLED_TURN} exec sleep 30")).await?;
         assert_eq!(rpc_conclusion(&turn), RpcConclusion::DidNotExit, "{turn:?}");
         Ok(())
+    }
+
+    #[test]
+    fn a_session_that_does_not_exit_is_explained_as_a_run_now_sees_it() {
+        // Review finding F4. A run no longer waits forever for such a session: it ends the
+        // group after the close grace and records the worker completed. The gate stays shut,
+        // but its reason must say what a run would actually do.
+        let reason = super::did_not_exit_reason("--steer stays locked");
+        assert!(!reason.contains("would not end"), "{reason}");
+        assert!(reason.contains("ended"), "{reason}");
+        assert!(
+            reason.contains(&format!(
+                "{}s",
+                aftman_workers::subprocess::DEFAULT_CLOSE_GRACE.as_secs()
+            )),
+            "{reason}"
+        );
+        assert!(reason.ends_with("--steer stays locked"), "{reason}");
     }
 
     #[tokio::test]

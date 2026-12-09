@@ -548,6 +548,26 @@ Where it appears:
 An ensemble escalation is an ordinary escalation on every surface, answered the same way; its
 `ESCALATION_RAISED` also names the `checks` it is about.
 
+### A retry's session on the surfaces (M8)
+
+`WORKER_STARTED` for the coding worker a `Retry` starts carries `resume`: resumed from which
+worker, or fresh and why ([04-workers.md §2.1](04-workers.md)). Every surface reads it through
+one typed decoder (`RetryContinuity::of_worker_started`) and shows only its fixed wording and
+the worker id; a value this release does not model is not shown. The backend's session id is
+not in the event and appears on no surface.
+
+- **A followed run** (`aftman run`, `aftman watch` off a terminal) adds a line under the
+  event: `retry: resumed the session of worker <id>` or `retry: fresh session (<reason>)`; its
+  launch lines say `resume on retry on` when the run has it.
+- **`aftman show`**'s decision timeline includes that event and line, since it is what the
+  retry decision did, and its posture block adds `retries     resume on retry <on|off|…>`.
+- **`aftman decisions`** prints `[seq] retry worker: …` with the same text.
+- **`aftman watch`** adds an `Info` note `retry: …` after `worker started`.
+- **The web** run-detail timeline row reads `worker <id> · resumed the session of worker <id>`
+  or `worker <id> · fresh session (<reason>)`, escaped with the rest of the row.
+- **`aftman doctor`** prints the setting under `retries` (§4), and `RUN_CREATED`'s `launch`
+  records it per run.
+
 ## 5. Surface 2 — herdr
 
 herdr is a terminal workspace manager for coding agents. Aftman works at **three graduated levels

@@ -42,7 +42,19 @@ pub fn event_lines(event: &EventEnvelope) -> Vec<String> {
     {
         lines.push(format!("        reason: {reason}"));
     }
+    if let Some(retry) = retry_continuity(event) {
+        lines.push(format!("        retry: {}", retry.describe()));
+    }
     lines
+}
+
+/// What a `WORKER_STARTED` for a retry's coding worker says about the earlier session
+/// (`docs/04-workers.md` §2.1): resumed from which worker, or fresh and why.
+fn retry_continuity(event: &EventEnvelope) -> Option<aftman_core::worker::RetryContinuity> {
+    if event.kind != EventKind::WorkerStarted {
+        return None;
+    }
+    aftman_core::worker::RetryContinuity::of_worker_started(&event.payload)
 }
 
 /// The text of a `WORKER_OUTPUT` event, if that is what this is.
@@ -340,6 +352,11 @@ pub fn launch_lines(payload: &Value) -> Vec<String> {
             get("steering")
         ));
     }
+    // Said only when on: off is the default, and every retry's worker says how it started.
+    let resume = get("resume_on_retry");
+    if resume.starts_with("on") {
+        lines.push(format!("resume on retry {resume}"));
+    }
     if get("permissions") == "auto-approve" {
         lines.push(auto_approve_warning());
     }
@@ -389,6 +406,10 @@ pub fn show_lines(
         if get("permissions") == "auto-approve" {
             lines.push(format!("            {}", auto_approve_warning()));
         }
+        // Absent from a run recorded before the setting existed: say nothing then.
+        if let Some(resume) = launch.get("resume_on_retry").and_then(Value::as_str) {
+            lines.push(format!("retries     resume on retry {resume}"));
+        }
     }
     if let Some(directive) = &state.last_directive {
         lines.push(format!(
@@ -435,6 +456,10 @@ pub fn timeline_lines(events: &[EventEnvelope]) -> Vec<String> {
             | EventKind::EscalationRaised
             | EventKind::EscalationAnswered
             | EventKind::RunFinished => out.extend(event_lines(event)),
+            // How a retry's worker started is part of what the retry decision did.
+            EventKind::WorkerStarted if retry_continuity(event).is_some() => {
+                out.extend(event_lines(event));
+            }
             _ => {}
         }
     }
@@ -492,6 +517,16 @@ pub fn decision_lines(events: &[EventEnvelope]) -> Vec<String> {
                             truncate(&line, ENSEMBLE_LINE_CHARS)
                         ));
                     }
+                }
+            }
+            EventKind::WorkerStarted => {
+                // The runtime carrying out a `Retry`: whether it continued the session.
+                if let Some(retry) = retry_continuity(event) {
+                    out.push(format!(
+                        "[{:>4}] retry worker: {}",
+                        event.seq.get(),
+                        retry.describe()
+                    ));
                 }
             }
             EventKind::AssessmentSkippedUnchanged => {
@@ -573,6 +608,51 @@ mod tests {
         assert_eq!(marker(EventKind::ModelError), "!");
         assert_eq!(marker(EventKind::EscalationRaised), "?");
         assert_eq!(marker(EventKind::WorkerStarted), ">");
+    }
+
+    #[test]
+    fn a_retrys_worker_says_whether_it_resumed_the_session() {
+        let from = aftman_core::ids::WorkerId::new();
+        let resumed = event(
+            9,
+            EventKind::WorkerStarted,
+            json!({"worker_id": "w", "kind": "claude", "task": "code",
+                   "mission_excerpt": "m", "resume": {"outcome": "resumed", "from": from}}),
+        );
+        let lines = event_lines(&resumed);
+        assert_eq!(
+            lines[1],
+            format!("        retry: resumed the session of worker {from}")
+        );
+        let fresh = event(
+            11,
+            EventKind::WorkerStarted,
+            json!({"worker_id": "w", "resume": {"outcome": "fresh", "reason": "disabled"}}),
+        );
+        let first = event(
+            3,
+            EventKind::WorkerStarted,
+            json!({"worker_id": "w", "kind": "claude", "task": "code"}),
+        );
+        assert_eq!(
+            event_lines(&first).len(),
+            1,
+            "a first worker says nothing of it"
+        );
+        let timeline = timeline_lines(&[first.clone(), resumed.clone(), fresh.clone()]);
+        assert_eq!(timeline.len(), 4, "{timeline:?}");
+        assert_eq!(
+            timeline[3],
+            "        retry: fresh session (--resume-on-retry is off)"
+        );
+        let decisions = decision_lines(&[first, resumed, fresh]);
+        assert_eq!(
+            decisions,
+            vec![
+                format!("[   9] retry worker: resumed the session of worker {from}"),
+                "[  11] retry worker: fresh session (--resume-on-retry is off)".to_owned(),
+            ]
+        );
     }
 
     #[test]
@@ -740,6 +820,13 @@ mod tests {
             ["using the simulated decision model (--simulate-model)"]
         );
         assert!(launch_lines(&json!({})).is_empty());
+        let resumed = launch_lines(
+            &json!({"launch": {"worker": "claude", "worker_mode": "one-shot", "steering": "unsupported",
+                "resume_on_retry": "on"}}),
+        );
+        assert_eq!(resumed[1], "resume on retry on");
+        let off = launch_lines(&json!({"launch": {"resume_on_retry": "off"}}));
+        assert!(off.is_empty(), "{off:?}");
     }
 
     #[test]

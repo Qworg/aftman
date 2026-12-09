@@ -321,6 +321,14 @@ pub enum RetryContinuity {
 }
 
 impl RetryContinuity {
+    /// The `resume` field of a `WORKER_STARTED` payload, if it has one and it is a shape
+    /// this release models. Surfaces render it through [`Self::describe`], so what reaches
+    /// a terminal or a page is a worker id and fixed words, never free text from the event.
+    #[must_use]
+    pub fn of_worker_started(payload: &serde_json::Value) -> Option<Self> {
+        serde_json::from_value(payload.get("resume")?.clone()).ok()
+    }
+
     /// One line for a surface: `resumed from <worker>` or `fresh: <reason>`.
     #[must_use]
     pub fn describe(&self) -> String {
@@ -626,6 +634,36 @@ mod tests {
         }
         assert_eq!(record.steer_count(), 0);
         assert_eq!(record.human_steer_count(), 2);
+    }
+
+    #[test]
+    fn a_retrys_continuity_is_read_back_from_its_event() -> Result<(), serde_json::Error> {
+        use super::{FreshStart, RetryContinuity};
+        let from = WorkerId::new();
+        let resumed = RetryContinuity::Resumed { from };
+        let payload =
+            serde_json::json!({"worker_id": "w", "resume": serde_json::to_value(resumed)?});
+        assert_eq!(RetryContinuity::of_worker_started(&payload), Some(resumed));
+        assert_eq!(
+            RetryContinuity::of_worker_started(
+                &serde_json::json!({"resume": {"outcome": "fresh", "reason": "no_session_id"}})
+            ),
+            Some(RetryContinuity::Fresh {
+                reason: FreshStart::NoSessionId
+            })
+        );
+        // Absent, or a shape this release does not model: nothing to show.
+        assert_eq!(
+            RetryContinuity::of_worker_started(&serde_json::json!({})),
+            None
+        );
+        assert_eq!(
+            RetryContinuity::of_worker_started(
+                &serde_json::json!({"resume": {"outcome": "fresh", "reason": "\u{1b}[2Jx"}})
+            ),
+            None
+        );
+        Ok(())
     }
 
     #[test]

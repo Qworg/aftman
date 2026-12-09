@@ -404,6 +404,12 @@ impl SubprocessWorker {
             message: "the child exited before it could be identified".to_owned(),
         })?;
         let pgid = pid as i32;
+        // A stop requested of an earlier group is not this one's, even if the kernel has given
+        // this group the same id.
+        *self
+            .terminating
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         // The session's steer ledger exists before its group is published, so a steer that
         // sees the group also finds the ledger it waits on.
         if spec.steer.supports_steering() {

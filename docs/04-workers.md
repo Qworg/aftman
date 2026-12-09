@@ -108,7 +108,7 @@ commands relevant to supervision:
 | Command | Purpose |
 | --- | --- |
 | `{"id":"1","type":"prompt","message":"<mission>"}` | Start the work |
-| `{"id":"steer-<n>","type":"steer","message":"<msg>"}` | Queue guidance into the running agent; the id is repeated in pi's answer |
+| `{"id":"steer-<uuid>","type":"steer","message":"<msg>"}` | Queue guidance into the running agent; the id, random and unguessable, is repeated in pi's answer |
 | `{"type":"follow_up","message":"<msg>"}` | Queue work for after the current run |
 | `{"type":"abort"}` | Stop the current turn |
 | `{"type":"get_state"}` | Session id, model, working directory |
@@ -151,6 +151,14 @@ look at the queue). `Queued` was true when it was said and is not revised; inste
 queue puts a line in the worker's output — *"the agent settled with N steering message(s) it
 had not taken; pi will not deliver them"* — so a person and a model judging the worker both see
 the guidance was lost. Queued still never means delivered.
+
+**These verdicts are advisory.** They are read from pi's stdout, which the agent's own tools can
+write to (a `bash` call can reach `/proc/$PPID/fd/1`). The steer id is a random v7 uuid, so the
+agent cannot address an answer to a steer it has not seen, and only the first answer to an id
+counts; but a worker that forges `agent_settled` or a `queue_update` can still make its steer
+read as `Rejected` or its queue as undelivered. A verdict therefore only does accounting — the
+steer budget, the record, a line in the log — and decides nothing on its own; like everything a
+worker emits, it is not evidence (§7).
 
 `SteerRecord` stores the outcome, the raw response, and the queue depth at send time. Policy may
 steer the same worker at most `max_steers_per_worker` times (default 1), because a queue that

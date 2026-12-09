@@ -75,6 +75,19 @@ pub fn is_valid_session_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// The most characters of a tool name kept, in [`ToolCall::name`] and in the log line.
+pub const TOOL_NAME_CHARS: usize = 64;
+
+/// Bound a tool name a backend reported: [`bound_line`] at [`TOOL_NAME_CHARS`], and `tool`
+/// when nothing is left.
+///
+/// The name is the agent's text, written to the readable log as a line of its own and shown
+/// to a model in the tool-name list.
+#[must_use]
+pub fn bound_tool_name(name: &str) -> String {
+    bound_line(name, TOOL_NAME_CHARS).unwrap_or_else(|| "tool".to_owned())
+}
+
 /// The longest terminal status kept in [`StreamActivity::terminal_status`].
 pub const TERMINAL_STATUS_CHARS: usize = 64;
 

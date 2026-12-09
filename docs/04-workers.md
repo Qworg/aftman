@@ -108,7 +108,9 @@ pi --print --mode json --no-session -- <mission>
   backend's own terminal status, and its own reason for failing (`terminal_error`, below). The
   status is a word, and is kept only as one: 1–64 characters of `[A-Za-z0-9_]` (every recorded
   status is), otherwise `unrecognized` (`activity::bound_terminal_status`, applied by the decoder
-  and again by the projection). The
+  and again by the projection). A tool name is the agent's text too: it is flattened to one line
+  with no control characters and at most 64 characters (`activity::bound_tool_name`) before it is
+  logged as `▸ <name>`, kept, or projected. The
   **counts** are what make a loop visible — a worker repeating one tool with identical results
   changes the count and nothing else — and they keep counting past the retention cap, because a
   long failing run is exactly the one whose count matters. The summary is published while the

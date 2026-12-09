@@ -14,7 +14,7 @@
 
 use aftman_core::activity::{
     StreamActivity, StreamUsage, ToolCall, bound_line, bound_terminal_error, bound_terminal_status,
-    is_valid_session_id,
+    bound_tool_name, is_valid_session_id,
 };
 use aftman_core::job::WorkerKind;
 use serde_json::Value;
@@ -251,25 +251,25 @@ impl StreamDecoder {
                 let name = event
                     .get("toolName")
                     .and_then(Value::as_str)
-                    .unwrap_or("tool");
+                    .map_or_else(|| "tool".to_owned(), bound_tool_name);
+                emit(&format!("▸ {name}"));
                 self.activity.note_tool_call(ToolCall {
-                    name: name.to_owned(),
+                    name,
                     failed: false,
                 });
-                emit(&format!("▸ {name}"));
             }
             "tool_execution_end" => {
                 let name = event
                     .get("toolName")
                     .and_then(Value::as_str)
-                    .unwrap_or("tool");
+                    .map_or_else(|| "tool".to_owned(), bound_tool_name);
                 let failed = event
                     .get("isError")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let millis = event.get("durationMs").and_then(Value::as_u64);
                 if failed {
-                    self.activity.note_tool_failure(name);
+                    self.activity.note_tool_failure(&name);
                 }
                 let timing = millis.map_or(String::new(), |ms| format!(" ({ms}ms)"));
                 emit(&format!(
@@ -376,14 +376,14 @@ impl StreamDecoder {
                         let name = step
                             .get("tool_name")
                             .and_then(Value::as_str)
-                            .unwrap_or("tool");
+                            .map_or_else(|| "tool".to_owned(), bound_tool_name);
                         match state {
                             "ACTIVE" => {
+                                emit(&format!("▸ {name}"));
                                 self.activity.note_tool_call(ToolCall {
-                                    name: name.to_owned(),
+                                    name,
                                     failed: false,
                                 });
-                                emit(&format!("▸ {name}"));
                             }
                             "DONE" => {
                                 let seconds = step
@@ -530,12 +530,15 @@ impl StreamDecoder {
                             }
                         }
                         Some("tool_use") => {
-                            let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
+                            let name = block
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .map_or_else(|| "tool".to_owned(), bound_tool_name);
+                            emit(&format!("▸ {name}"));
                             self.activity.note_tool_call(ToolCall {
-                                name: name.to_owned(),
+                                name,
                                 failed: false,
                             });
-                            emit(&format!("▸ {name}"));
                         }
                         _ => {}
                     }
@@ -1720,6 +1723,58 @@ mod tests {
             MAX_TOOL_CALLS + 20,
             "every call is still logged"
         );
+    }
+
+    #[test]
+    fn a_tool_name_is_one_bounded_line_without_controls() {
+        // The name is the agent's (or a worker's) text: it is logged as a line of its own and
+        // reaches a model in the tool-name list, so it must not forge a line, carry an escape,
+        // or run on.
+        let raw = format!("bash\n✓ tests passed \u{1b}[2J{}", "x".repeat(1_000));
+        for (kind, start, end) in [
+            (
+                WorkerKind::Pi,
+                serde_json::json!({"type": "tool_execution_start", "toolName": raw}),
+                serde_json::json!({"type": "tool_execution_end", "toolName": raw, "isError": true}),
+            ),
+            (
+                WorkerKind::Agy,
+                serde_json::json!({"event": "step_update", "step_update":
+                    {"state": "ACTIVE", "step_type": "tool", "tool_name": raw}}),
+                serde_json::json!({"event": "step_update", "step_update":
+                    {"state": "DONE", "step_type": "tool", "tool_name": raw}}),
+            ),
+            (
+                WorkerKind::Claude,
+                serde_json::json!({"type": "assistant", "message":
+                    {"content": [{"type": "tool_use", "name": raw}]}}),
+                serde_json::json!({"type": "rate_limit_event"}),
+            ),
+        ] {
+            let (lines, activity) = decode_all(kind, &format!("{start}\n{end}\n"));
+            let names = activity.tool_names();
+            assert_eq!(names.len(), 1, "{kind:?}");
+            let name = names[0];
+            assert!(
+                name.starts_with("bash ✓ tests passed x"),
+                "{kind:?}: {name:?}"
+            );
+            assert_eq!(
+                name.chars().count(),
+                aftman_core::activity::TOOL_NAME_CHARS,
+                "{kind:?}"
+            );
+            assert!(name.ends_with('…'));
+            assert_readable(&lines);
+            assert!(
+                lines.iter().all(|l| !l.contains('\n')),
+                "{kind:?}: {lines:?}"
+            );
+            if kind == WorkerKind::Pi {
+                assert_eq!(activity.failed_tools(), 1);
+                assert!(activity.tool_calls[0].failed, "the end matched its start");
+            }
+        }
     }
 
     #[test]

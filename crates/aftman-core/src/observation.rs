@@ -337,7 +337,8 @@ impl WorkerActivityExcerpt {
             tool_names: names
                 .iter()
                 .take(MAX_ACTIVITY_TOOL_NAMES)
-                .map(|name| (*name).to_owned())
+                // Bounded again: the names in a record are not trusted to be.
+                .map(|name| crate::activity::bound_tool_name(name))
                 .collect(),
             calls_truncated: activity.calls_truncated(),
             input_tokens: activity.usage.and_then(|usage| usage.input_tokens),
@@ -1386,6 +1387,21 @@ mod worker_evidence_tests {
                 .as_object()
                 .is_some_and(|a| a.contains_key("terminal_error"))
         );
+    }
+
+    #[test]
+    fn tool_names_are_bounded_on_their_way_to_a_model() {
+        let activity = StreamActivity {
+            tool_calls: vec![ToolCall {
+                name: format!("read\n\u{1b}[2J{}", "z".repeat(500)),
+                failed: false,
+            }],
+            ..StreamActivity::default()
+        };
+        let excerpt = WorkerActivityExcerpt::from_activity(&activity);
+        let name = &excerpt.tool_names[0];
+        assert!(name.starts_with("read z"), "{name:?}");
+        assert_eq!(name.chars().count(), crate::activity::TOOL_NAME_CHARS);
     }
 
     #[test]

@@ -194,7 +194,9 @@ pi --print --mode json --no-session -- <mission>
   `result.usage` tokens are the run's but `total_cost_usd` is the session's, so the cost is the
   sum of `model_usage_since_last_result[*].costUSD` (the first run's cost plus the resumed run's
   is the total exactly); a claude without that field (2.1.293) gives only `total_cost_usd`,
-  which is the run's on a first run and the session's after a resume.
+  which is the run's on a first run and the session's after a resume. The field present with
+  no `costUSD` in it — `{}` on a failed run (`claude/failed-bad-model.jsonl`) — is treated as
+  absent, so the total is used, never a sum of nothing (which as a float is `-0.0`).
 - The three structured backends agree on almost nothing. `pi` and `claude` envelope events under
   `type`; **`agy` uses `event`**. A decoder that assumed one key produces an empty activity
   summary for the other and reports a busy worker as quiet — a failure that looks like good news,

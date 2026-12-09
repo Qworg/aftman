@@ -628,15 +628,20 @@ impl StreamDecoder {
                     // recorded on claude 2.1.340, a resumed run's total was the first run's cost
                     // plus `model_usage_since_last_result`'s exactly. That field is this run's
                     // cost, per model; a claude without it (2.1.293) reports only the total,
-                    // which is the run's unless the run resumed a session.
+                    // which is the run's unless the run resumed a session. A field with no
+                    // `costUSD` in it (`{}`, as on a failed run) says nothing about cost, so the
+                    // total is used then too; and the sum starts at `0.0`, as `Sum` for floats
+                    // starts at `-0.0`, which would reach the model as `-0.0`.
                     let since_last = event
                         .get("model_usage_since_last_result")
                         .and_then(Value::as_object)
-                        .map(|models| {
+                        .and_then(|models| {
                             models
                                 .values()
                                 .filter_map(|model| model.get("costUSD").and_then(Value::as_f64))
-                                .sum::<f64>()
+                                .fold(None, |sum: Option<f64>, cost| {
+                                    Some(sum.unwrap_or(0.0) + cost)
+                                })
                         });
                     self.activity.usage = Some(StreamUsage {
                         input_tokens: usage.get("input_tokens").and_then(Value::as_u64),
@@ -993,6 +998,35 @@ mod tests {
         let (_, activity) = decode_all(WorkerKind::Claude, CLAUDE);
         let cost = activity.usage.and_then(|u| u.cost_usd).ok_or("a cost")?;
         assert!((cost - 0.099_024).abs() < 1e-12, "{cost}");
+        Ok(())
+    }
+
+    #[test]
+    fn an_empty_per_run_cost_falls_back_to_the_total_and_is_never_negative_zero() -> TestResult {
+        // Final review F5. The recorded failure has `model_usage_since_last_result: {}`: an
+        // empty sum of floats is `-0.0`, which reached the model as `-0.0`, and an empty map
+        // (or one with no `costUSD`) hid `total_cost_usd` behind a 0.
+        let (_, activity) = decode_all(WorkerKind::Claude, CLAUDE_FAILED);
+        let cost = activity.usage.and_then(|u| u.cost_usd).ok_or("a cost")?;
+        assert!(cost == 0.0 && cost.is_sign_positive(), "{cost:?}");
+        assert_eq!(serde_json::to_string(&cost)?, "0.0");
+        let result = |since_last: &str| {
+            format!(
+                r#"{{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.5,"usage":{{"input_tokens":1,"output_tokens":1}},"model_usage_since_last_result":{since_last}}}"#
+            ) + "\n"
+        };
+        for (since_last, want) in [
+            ("{}", 0.5),
+            (r#"{"m":{"inputTokens":1}}"#, 0.5),
+            (r#"{"m":{"costUSD":0.25},"n":{"inputTokens":1}}"#, 0.25),
+        ] {
+            let (_, activity) = decode_all(WorkerKind::Claude, &result(since_last));
+            let cost = activity.usage.and_then(|u| u.cost_usd).ok_or("a cost")?;
+            assert!(
+                (cost - want).abs() < 1e-12 && cost.is_sign_positive(),
+                "{since_last}: {cost:?}"
+            );
+        }
         Ok(())
     }
 

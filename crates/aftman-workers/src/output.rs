@@ -13,7 +13,7 @@
 //! `docs/04-workers.md` §12 for why they exist.
 
 use aftman_core::activity::{
-    StreamActivity, StreamUsage, ToolCall, bound_terminal_error, is_valid_session_id,
+    StreamActivity, StreamUsage, ToolCall, bound_line, bound_terminal_error, is_valid_session_id,
 };
 use aftman_core::job::WorkerKind;
 use serde_json::Value;
@@ -309,14 +309,15 @@ impl StreamDecoder {
                     return;
                 }
                 let why = if event.get("success").and_then(Value::as_bool) == Some(false) {
-                    // Flattened like any reason a backend gives (one line, no controls), then
-                    // held to the shorter refusal cap.
-                    let error = event
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .and_then(bound_terminal_error)
-                        .unwrap_or_else(|| "no reason given".to_owned());
-                    Some(error.chars().take(REFUSAL_CHARS).collect::<String>())
+                    // Flattened like any reason a backend gives (one line, no controls), and
+                    // held to the shorter refusal cap in the same step, so a cut keeps its `…`.
+                    Some(
+                        event
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .and_then(|error| bound_line(error, REFUSAL_CHARS))
+                            .unwrap_or_else(|| "no reason given".to_owned()),
+                    )
                 } else if event
                     .get("data")
                     .and_then(|data| data.get("disposition"))
@@ -1208,6 +1209,24 @@ mod tests {
         );
         // It is pi's own failure reason, so the activity carries it like any other.
         assert_eq!(decoder.activity().terminal_error.as_deref(), Some(why));
+    }
+
+    #[test]
+    fn a_cut_refusal_reason_says_it_was_cut() {
+        // Longer than the refusal cap: shorter than the general cap, and longer than both.
+        for length in [300, 1_000] {
+            let refused = serde_json::json!({
+                "id": "mission", "type": "response", "command": "prompt", "success": false,
+                "error": "x".repeat(length),
+            });
+            let mut decoder = StreamDecoder::new(WorkerKind::Pi);
+            decoder.push(&format!("{refused}\n"), &mut |_| {});
+            let Some(SessionEnd::Refused(why)) = decoder.session_end() else {
+                panic!("a refusal ends the session");
+            };
+            assert_eq!(why.chars().count(), super::REFUSAL_CHARS, "{length}");
+            assert!(why.ends_with('…'), "{length}: the cut is marked");
+        }
     }
 
     #[test]

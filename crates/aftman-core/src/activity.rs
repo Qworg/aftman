@@ -75,25 +75,34 @@ pub fn is_valid_session_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// Bound a backend's own failure reason for [`StreamActivity::terminal_error`].
-///
-/// Terminal control sequences are removed, every remaining run of whitespace (newlines and
-/// tabs included) becomes one space, and the result is capped at [`TERMINAL_ERROR_CHARS`]
-/// characters with a trailing `…` when it was cut. `None` when nothing is left.
-///
-/// One line, because the reason is also written to the readable log as a line of its own, and
-/// a newline in it would let the backend forge the next one.
+/// Bound a backend's own failure reason for [`StreamActivity::terminal_error`]: [`bound_line`]
+/// at [`TERMINAL_ERROR_CHARS`].
 #[must_use]
 pub fn bound_terminal_error(text: &str) -> Option<String> {
+    bound_line(text, TERMINAL_ERROR_CHARS)
+}
+
+/// Bound text a backend wrote to one line of at most `cap_chars` characters.
+///
+/// Terminal control sequences are removed, every remaining run of whitespace (newlines and
+/// tabs included) becomes one space, and the result is capped at `cap_chars` characters, the
+/// last of which is `…` when it was cut. `None` when nothing is left (or `cap_chars` is 0).
+///
+/// One line, because such text is also written to the readable log as a line of its own, and
+/// a newline in it would let the backend forge the next one. The cap is a parameter, rather
+/// than a second cut by the caller, so the mark that says the text was cut is never itself
+/// cut off.
+#[must_use]
+pub fn bound_line(text: &str, cap_chars: usize) -> Option<String> {
     let stripped = crate::ansi::strip_control(text);
     let flat = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.is_empty() {
+    if flat.is_empty() || cap_chars == 0 {
         return None;
     }
-    if flat.chars().count() <= TERMINAL_ERROR_CHARS {
+    if flat.chars().count() <= cap_chars {
         return Some(flat);
     }
-    let mut capped: String = flat.chars().take(TERMINAL_ERROR_CHARS - 1).collect();
+    let mut capped: String = flat.chars().take(cap_chars - 1).collect();
     capped.push('…');
     Some(capped)
 }

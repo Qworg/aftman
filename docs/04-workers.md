@@ -180,7 +180,7 @@ compaction, a steer or follow-up work can follow it. The session also ends when 
 to the mission's `prompt` is `success: false` or `disposition: "handled"`: pi documents that no
 run follows either, so no `agent_settled` will come. That worker ends as a `StreamError` carrying
 pi's reason (a bad `--model` is enough to cause it), never as `Completed`. The reason is flattened
-to one line with no control characters and held to 200 characters before it is logged or kept —
+to one line with no control characters and held to 200 characters (the last a `…` when cut) before it is logged or kept —
 it is written as a log line of its own, and a newline in it would forge the next one — and it is
 the activity's `terminal_error` (§3.1) too. A steer sent after the
 session settled is `Rejected` ("the agent has settled"), not `Unsupported` — the backend is still

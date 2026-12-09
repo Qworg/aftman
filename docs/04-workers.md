@@ -151,6 +151,28 @@ classified **as if it had exited 0**: `Completed` after `agent_settled`, the `St
 after a refusal. The agent had said it would not continue; only its shutdown hung, and what the
 work amounts to is for the checks to judge, not for an exit status the supervisor caused.
 
+**Extension dialogs.** pi forwards an extension's `ctx.ui` calls as `extension_ui_request`
+records (pi's `docs/rpc-extension-ui.md`). The *dialog* methods — `select`, `confirm`, `input`,
+`editor` — block the session until the client writes an `extension_ui_response` with the
+request's `id`; the fire-and-forget ones (`notify`, `setStatus`, `setWidget`, `setTitle`,
+`set_editor_text`) expect nothing. No person is attached to a subprocess worker (a herdr pane
+is a different backend, where pi runs in its own TUI), so an unanswered dialog would hold the
+run until `worker_timeout`. Each dialog is answered with pi's documented cancellation,
+
+```json
+{"type":"extension_ui_response","id":"<id>","cancelled":true}
+```
+
+which the extension receives as `undefined` (`select`/`input`/`editor`) or `false`
+(`confirm`). The worker's output gets a line naming the method and the title (one line,
+bounded) and saying aftman cancelled it, so a person reading the log and a model judging the
+worker both see that the agent was refused something it asked for. Fire-and-forget requests
+get no answer and no line. Bounded: at most 32 dialogs per session are answered
+(`rpc::MAX_DIALOG_ANSWERS`); past that one line says so and the rest are left — a dialog with
+a `timeout` resolves itself, one without stalls until `worker_timeout`. An id that is not a
+short string cannot be echoed back and is logged, not answered. The recorded pi 1.8.0
+session (`pi/rpc-steer.jsonl`) has only `setStatus` and `setWidget`.
+
 `abort` is used for `TerminateReason::Timeout | Cancelled` (a `terminate` for either, and the
 worker's own `worker_timeout`): the worker writes `{"type":"abort"}`, then closes stdin, waits
 `terminate_grace`, then kills the process group. pi reads its input in order, so the turn is

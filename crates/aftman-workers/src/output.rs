@@ -89,6 +89,8 @@ pub struct StreamDecoder {
     activity: StreamActivity,
     /// The agent said it has no more work: see [`StreamDecoder::session_end`].
     end: Option<SessionEnd>,
+    /// RPC records that ask something of the client (`crate::rpc`).
+    rpc: crate::rpc::RpcTracker,
 }
 
 impl std::fmt::Debug for StreamDecoder {
@@ -110,7 +112,13 @@ impl StreamDecoder {
             prose: String::new(),
             activity: StreamActivity::default(),
             end: None,
+            rpc: crate::rpc::RpcTracker::default(),
         }
+    }
+
+    /// The ids of extension dialogs to cancel since the last call (`crate::rpc`).
+    pub fn take_dialogs(&mut self) -> Vec<String> {
+        self.rpc.take_dialogs()
     }
 
     /// Feed a chunk. Each complete line is rendered through `emit`.
@@ -276,6 +284,12 @@ impl StreamDecoder {
                 self.activity.aborted = event.get("aborted").and_then(Value::as_bool);
                 if self.end.is_none() {
                     self.end = Some(SessionEnd::Settled);
+                }
+            }
+            // RPC mode only: a dialog blocks the session until it is answered.
+            "extension_ui_request" => {
+                if let Some(line) = self.rpc.extension_ui_request(event) {
+                    emit(&line);
                 }
             }
             // RPC mode only: pi's answer to a command. The one that matters is the answer to

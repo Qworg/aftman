@@ -53,6 +53,14 @@ pub const DEFAULT_CLOSE_GRACE: Duration = Duration::from_secs(10);
 /// The bytes read from a pipe in one call.
 const READ_CHUNK: usize = 8 * 1024;
 
+/// What a long-lived session's stdout pump reports back to `run`, which owns its input.
+struct SessionChannels {
+    /// The agent has no more work (`agent_settled`, or a refused mission).
+    end: tokio::sync::oneshot::Sender<crate::output::SessionEnd>,
+    /// Extension dialogs to cancel (`crate::rpc`).
+    dialogs: mpsc::Sender<String>,
+}
+
 /// How to launch one backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandSpec {
@@ -494,6 +502,17 @@ impl SubprocessWorker {
         true
     }
 
+    /// Dismiss an extension dialog with pi's documented cancellation (`crate::rpc`). The
+    /// worker's output already says it was asked and cancelled.
+    async fn cancel_dialog(&self, id: &str) {
+        match self.write_stdin(&crate::rpc::cancel_dialog(id)).await {
+            Ok(()) => tracing::info!(dialog = id, "cancelled an extension dialog"),
+            Err(error) => {
+                tracing::debug!(dialog = id, %error, "could not cancel an extension dialog");
+            }
+        }
+    }
+
     /// Close the worker's input: for a `pi --mode rpc` session, the request to shut down.
     ///
     /// Waits for a steer that is mid-write, which is bounded by that write's own timeout.
@@ -549,8 +568,12 @@ async fn pump(
     activity: std::sync::Arc<Mutex<Option<StreamActivity>>>,
     sink: WorkerEventSink,
     kind: WorkerKind,
-    mut session_end: Option<tokio::sync::oneshot::Sender<crate::output::SessionEnd>>,
+    session: Option<SessionChannels>,
 ) {
+    let (mut session_end, dialogs) = match session {
+        Some(SessionChannels { end, dialogs }) => (Some(end), Some(dialogs)),
+        None => (None, None),
+    };
     // Only a *structured* backend's stdout goes through the decoder. A `Generic` worker's
     // output is already the readable form: decoding it buffers it waiting for a newline it
     // may never have, rescans the buffer on every chunk, and publishes `tool_calls: 0` —
@@ -601,6 +624,20 @@ async fn pump(
                 // Signal after the bytes are visible, so a woken watcher always sees
                 // the output that woke it.
                 sink.activity();
+                // Dialogs to cancel, before the end: a dialog read in the same chunk as the
+                // settle was asked first. The decoder bounds how many there can be, and the
+                // channel holds that many, so nothing waits here.
+                if let Some(decoder) = decoder.as_mut() {
+                    for id in decoder.take_dialogs() {
+                        if let Some(dialogs) = dialogs.as_ref()
+                            && dialogs.try_send(id).is_err()
+                        {
+                            tracing::debug!(
+                                "an extension dialog could not be queued for an answer"
+                            );
+                        }
+                    }
+                }
                 // Once only: the session closes its input once.
                 if let Some(end) = decoder.as_ref().and_then(StreamDecoder::session_end)
                     && let Some(sender) = session_end.take()
@@ -710,11 +747,19 @@ impl Worker for SubprocessWorker {
         // waits for its input to close. The stdout decoder says when the agent has settled
         // (or refused the mission, after which nothing will settle), and the run then closes
         // stdin, which is pi's documented orderly shutdown.
-        let (end_sender, mut end_receiver) = if spec.steer.supports_steering() {
-            let (sender, receiver) = tokio::sync::oneshot::channel();
-            (Some(sender), Some(receiver))
+        //
+        // The same session's extension dialogs block it until they are answered, and no one is
+        // attached to answer them: each is cancelled (`crate::rpc`).
+        let (session, mut end_receiver, mut dialog_receiver) = if spec.steer.supports_steering() {
+            let (end, end_receiver) = tokio::sync::oneshot::channel();
+            let (dialogs, dialog_receiver) = mpsc::channel(crate::rpc::MAX_DIALOG_ANSWERS);
+            (
+                Some(SessionChannels { end, dialogs }),
+                Some(end_receiver),
+                Some(dialog_receiver),
+            )
         } else {
-            (None, None)
+            (None, None, None)
         };
         let stdout_task = child.stdout.take().map(|pipe| {
             tokio::spawn(pump(
@@ -724,7 +769,7 @@ impl Worker for SubprocessWorker {
                 std::sync::Arc::clone(&ctx.activity),
                 sink.clone(),
                 self.kind,
-                end_sender,
+                session,
             ))
         });
         let stderr_task = child.stderr.take().map(|pipe| {
@@ -746,32 +791,35 @@ impl Worker for SubprocessWorker {
         let exit = async {
             let exit = self.end_group_on_exit(&mut child, pgid);
             tokio::pin!(exit);
-            if let Some(receiver) = end_receiver.as_mut() {
-                tokio::select! {
-                    status = &mut exit => return status,
-                    end = receiver => {
-                        // `Err`: the stream ended without saying; the exit decides.
-                        if let Ok(end) = end {
-                            if let crate::output::SessionEnd::Refused(why) = end {
-                                refused = Some(why);
-                            }
-                            self.close_stdin().await;
-                            // Bounded: the agent has said it will not continue, so a shutdown
-                            // that hangs is not worth `worker_timeout`.
-                            if let Ok(status) =
-                                tokio::time::timeout(self.close_grace, &mut exit).await
-                            {
-                                return status;
-                            }
-                            tracing::warn!(
-                                pgid,
-                                grace = ?self.close_grace,
-                                "the session did not exit after its input closed; ending its group"
-                            );
-                            ended_after_close = true;
-                            self.signal_live(pgid, Signal::SIGKILL);
-                        }
+            if let (Some(receiver), Some(dialogs)) =
+                (end_receiver.as_mut(), dialog_receiver.as_mut())
+            {
+                let end = loop {
+                    tokio::select! {
+                        biased;
+                        status = &mut exit => return status,
+                        Some(id) = dialogs.recv() => self.cancel_dialog(&id).await,
+                        end = &mut *receiver => break end,
                     }
+                };
+                // `Err`: the stream ended without saying; the exit decides.
+                if let Ok(end) = end {
+                    if let crate::output::SessionEnd::Refused(why) = end {
+                        refused = Some(why);
+                    }
+                    self.close_stdin().await;
+                    // Bounded: the agent has said it will not continue, so a shutdown that
+                    // hangs is not worth `worker_timeout`.
+                    if let Ok(status) = tokio::time::timeout(self.close_grace, &mut exit).await {
+                        return status;
+                    }
+                    tracing::warn!(
+                        pgid,
+                        grace = ?self.close_grace,
+                        "the session did not exit after its input closed; ending its group"
+                    );
+                    ended_after_close = true;
+                    self.signal_live(pgid, Signal::SIGKILL);
                 }
             }
             exit.await
@@ -1126,6 +1174,42 @@ mod tests {
                 other => return Err(format!("expected a failure, got {other:?}").into()),
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_extension_dialog_is_cancelled_and_fire_and_forget_is_left_alone() -> TestResult {
+        // pi's RPC extension UI: a `confirm` blocks the session until the client answers with
+        // the request's id. Nobody answered, so an extension that asked hung a `--steer` run
+        // until `worker_timeout`. `setStatus` expects no answer and must get none.
+        let mut session = spec(concat!(
+            "read -r prompt; ",
+            "printf '%s\\n' '{\"type\":\"extension_ui_request\",\"id\":\"s-1\",\"method\":\"setStatus\",\"statusKey\":\"k\",\"statusText\":\"x\"}'; ",
+            "printf '%s\\n' '{\"type\":\"extension_ui_request\",\"id\":\"d-1\",\"method\":\"confirm\",\"title\":\"Allow dangerous command?\",\"message\":\"rm -rf\"}'; ",
+            "read -r answer; echo \"answer: $answer\" >&2; ",
+            "printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":false}'; ",
+            "while read -r extra; do echo \"extra: $extra\" >&2; done"
+        ));
+        session.steer = SteerProtocol::PiRpc;
+        let worker = SubprocessWorker::new(WorkerKind::Pi, session);
+        let started = tokio::time::Instant::now();
+        let (outcome, text) = drive(&worker, ctx(fresh_log(), Duration::from_secs(5))).await?;
+        assert_eq!(outcome, WorkerOutcome::Completed, "{text}");
+        assert!(started.elapsed() < Duration::from_secs(4), "{text}");
+        assert!(
+            text.contains(
+                r#"answer: {"type":"extension_ui_response","id":"d-1","cancelled":true}"#
+            ) || text.contains(
+                r#"answer: {"cancelled":true,"id":"d-1","type":"extension_ui_response"}"#
+            ),
+            "the dialog is answered with pi's cancellation: {text}"
+        );
+        assert!(!text.contains("extra:"), "nothing else is written: {text}");
+        assert!(
+            text.contains("asked to confirm \"Allow dangerous command?\"")
+                && text.contains("cancelled it"),
+            "the log says what was asked and that aftman cancelled it: {text}"
+        );
         Ok(())
     }
 

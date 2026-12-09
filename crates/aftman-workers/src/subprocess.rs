@@ -42,6 +42,14 @@ use crate::output::StreamDecoder;
 /// How long to wait between `SIGINT` and `SIGKILL`.
 pub const DEFAULT_TERMINATE_GRACE: Duration = Duration::from_secs(5);
 
+/// How long a long-lived session (`pi --mode rpc`) is given to exit once its input has been
+/// closed — at `agent_settled`, or after pi refused the mission — before its group is ended.
+///
+/// pi documents that it "waits for pending work to finish before exiting, so give it time";
+/// but the agent has already said it will not continue, and the recorded session exited in
+/// 0.03 s. Without a bound, a session whose shutdown hangs held the run until `worker_timeout`.
+pub const DEFAULT_CLOSE_GRACE: Duration = Duration::from_secs(10);
+
 /// The bytes read from a pipe in one call.
 const READ_CHUNK: usize = 8 * 1024;
 
@@ -113,6 +121,8 @@ pub struct SubprocessWorker {
     kind: WorkerKind,
     source: SpecSource,
     terminate_grace: Duration,
+    /// See [`DEFAULT_CLOSE_GRACE`].
+    close_grace: Duration,
     /// The process group to signal. Zero means no worker is running.
     pgid: std::sync::atomic::AtomicI32,
     /// Held while the group is signalled and while `run` retires it before reaping its
@@ -173,6 +183,7 @@ impl SubprocessWorker {
             kind,
             source: SpecSource::Fixed(spec),
             terminate_grace: DEFAULT_TERMINATE_GRACE,
+            close_grace: DEFAULT_CLOSE_GRACE,
             pgid: std::sync::atomic::AtomicI32::new(0),
             signal_lock: Mutex::new(()),
             stdin: tokio::sync::Mutex::new(None),
@@ -196,6 +207,7 @@ impl SubprocessWorker {
                 mission_dir,
             },
             terminate_grace: DEFAULT_TERMINATE_GRACE,
+            close_grace: DEFAULT_CLOSE_GRACE,
             pgid: std::sync::atomic::AtomicI32::new(0),
             signal_lock: Mutex::new(()),
             stdin: tokio::sync::Mutex::new(None),
@@ -239,6 +251,12 @@ impl SubprocessWorker {
     #[must_use]
     pub fn with_terminate_grace(mut self, grace: Duration) -> Self {
         self.terminate_grace = grace;
+        self
+    }
+
+    #[must_use]
+    pub fn with_close_grace(mut self, grace: Duration) -> Self {
+        self.close_grace = grace;
         self
     }
 
@@ -722,6 +740,9 @@ impl Worker for SubprocessWorker {
         });
 
         let mut refused: Option<String> = None;
+        // The session's work was over, but it did not exit after its input closed, and its
+        // group was ended for it.
+        let mut ended_after_close = false;
         let exit = async {
             let exit = self.end_group_on_exit(&mut child, pgid);
             tokio::pin!(exit);
@@ -735,6 +756,20 @@ impl Worker for SubprocessWorker {
                                 refused = Some(why);
                             }
                             self.close_stdin().await;
+                            // Bounded: the agent has said it will not continue, so a shutdown
+                            // that hangs is not worth `worker_timeout`.
+                            if let Ok(status) =
+                                tokio::time::timeout(self.close_grace, &mut exit).await
+                            {
+                                return status;
+                            }
+                            tracing::warn!(
+                                pgid,
+                                grace = ?self.close_grace,
+                                "the session did not exit after its input closed; ending its group"
+                            );
+                            ended_after_close = true;
+                            self.signal_live(pgid, Signal::SIGKILL);
                         }
                     }
                 }
@@ -749,6 +784,10 @@ impl Worker for SubprocessWorker {
                     refused.take().unwrap_or_default()
                 ),
             },
+            // The agent settled and its input was closed; only its shutdown hung. That is
+            // classified as if it had exited 0 — the work had settled, and what it amounts
+            // to is for the checks to judge — and the log says what was done.
+            Ok(Ok(_)) if ended_after_close => WorkerOutcome::Completed,
             Ok(Ok(status)) => {
                 if status.success() {
                     WorkerOutcome::Completed
@@ -774,6 +813,19 @@ impl Worker for SubprocessWorker {
                 WorkerOutcome::TimedOut
             }
         };
+        if ended_after_close {
+            ctx.output
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(
+                    Stream::Stderr,
+                    &format!(
+                        "aftman: the session did not exit within {}s of its input closing, \
+                         although the agent had finished; its process group was ended\n",
+                        self.close_grace.as_secs_f32()
+                    ),
+                );
+        }
 
         // The pipes reach EOF only when every process holding them exits. The worker's group
         // was killed when its leader exited (`end_group_on_exit`), so a helper it left running
@@ -1072,6 +1124,44 @@ mod tests {
                     assert!(message.contains(reason), "{message}");
                 }
                 other => return Err(format!("expected a failure, got {other:?}").into()),
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_session_that_will_not_exit_after_its_input_closes_is_ended() -> TestResult {
+        // The input is closed at `agent_settled` (or after a refused prompt), and pi exits.
+        // One that does not held the run until `worker_timeout` — 45 minutes — although the
+        // agent had said it would not continue.
+        let refused = r#"{"id":"mission","type":"response","command":"prompt","success":false,"error":"Model not found: x"}"#;
+        for (last, settled) in [
+            (r#"{"type":"agent_settled","aborted":false}"#, true),
+            (refused, false),
+        ] {
+            let mut session = spec(&format!(
+                "read -r prompt; printf '%s\\n' '{last}'; trap '' INT TERM HUP; sleep 30"
+            ));
+            session.steer = SteerProtocol::PiRpc;
+            let worker = SubprocessWorker::new(WorkerKind::Pi, session)
+                .with_close_grace(Duration::from_millis(300));
+            let started = tokio::time::Instant::now();
+            let (outcome, text) =
+                drive_quiet(&worker, ctx(fresh_log(), Duration::from_secs(5))).await?;
+            assert!(
+                started.elapsed() < Duration::from_secs(4),
+                "ended by the close grace, not the timeout: {:?} {text}",
+                started.elapsed()
+            );
+            assert!(text.contains("process group was ended"), "{text}");
+            if settled {
+                // The work had settled; only the shutdown hung.
+                assert_eq!(outcome, WorkerOutcome::Completed, "{text}");
+            } else {
+                assert!(
+                    matches!(&outcome, WorkerOutcome::StreamError { message } if message.contains("Model not found")),
+                    "{outcome:?}"
+                );
             }
         }
         Ok(())

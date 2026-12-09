@@ -144,6 +144,13 @@ session settled is `Rejected` ("the agent has settled"), not `Unsupported` — t
 steerable. Before
 this, nothing closed stdin and an RPC run could end only at `worker_timeout` or by a policy stop.
 
+The wait for the exit after the close is bounded too, by a close grace of 10 s
+(`DEFAULT_CLOSE_GRACE`; the recorded session exited 0.03 s after its close). A session still
+alive then has its process group killed, and a line in its output says so. Such a worker is
+classified **as if it had exited 0**: `Completed` after `agent_settled`, the `StreamError` above
+after a refusal. The agent had said it would not continue; only its shutdown hung, and what the
+work amounts to is for the checks to judge, not for an exit status the supervisor caused.
+
 `abort` is used for `TerminateReason::Timeout | Cancelled` (a `terminate` for either, and the
 worker's own `worker_timeout`): the worker writes `{"type":"abort"}`, then closes stdin, waits
 `terminate_grace`, then kills the process group. pi reads its input in order, so the turn is

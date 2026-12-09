@@ -151,6 +151,9 @@ pub struct Turn {
     /// verifier's session is never written to disk: it is not the coding session, nothing
     /// may resume it, and it must not pollute the operator's session list.
     pub verifier: bool,
+    /// The backend session this worker continues (`WorkerCtx::resume`): `claude --resume
+    /// <id>`, `agy --conversation <id>`. Checked again here, where it becomes an argument.
+    pub resume: Option<String>,
 }
 
 impl Turn {
@@ -160,8 +163,28 @@ impl Turn {
         Self {
             timeout: Some(ctx.timeout),
             verifier: ctx.task == aftman_core::job::TaskKind::Verify,
+            resume: ctx.resume.clone(),
         }
     }
+}
+
+/// The session a turn continues, checked where it becomes an argument.
+///
+/// Defence in depth: the runtime only passes an id `activity::is_valid_session_id`
+/// accepted when the stream was decoded, and this checks it again rather than trust that
+/// nothing changed it on the way. A verifier never continues a session: it is not the
+/// coding session, and the runtime never asks for it.
+fn resume_id(turn: &Turn) -> Result<Option<&str>, SpecError> {
+    let Some(id) = turn.resume.as_deref() else {
+        return Ok(None);
+    };
+    if turn.verifier {
+        return Err(SpecError::VerifierResume);
+    }
+    if !aftman_core::activity::is_valid_session_id(id) {
+        return Err(SpecError::InvalidSessionId);
+    }
+    Ok(Some(id))
 }
 
 /// The most headroom [`print_timeout`] keeps between the CLI's limit and the supervisor's.
@@ -229,6 +252,16 @@ pub enum SpecError {
 
     #[error("`{kind}` cannot be built here: {reason}")]
     UnsupportedBackend { kind: String, reason: String },
+
+    // The id itself is not echoed: it came from a worker's stream.
+    #[error(
+        "the session to resume is not an id aftman may pass as an argument (1 to 128 of \
+         [A-Za-z0-9_-], not starting with `-`)"
+    )]
+    InvalidSessionId,
+
+    #[error("a verifier never resumes a session")]
+    VerifierResume,
 }
 
 /// Check the mission fits in one argv element.
@@ -313,11 +346,17 @@ pub fn pi_rpc(options: &BackendOptions) -> CommandSpec {
 /// consumes the following token as its prompt.
 pub fn agy(mission: &str, options: &BackendOptions, turn: &Turn) -> Result<CommandSpec, SpecError> {
     check_mission_len(mission)?;
+    let resume = resume_id(turn)?;
     let mut args = vec![
         format!("--print={mission}"),
         "--output-format".to_owned(),
         "stream-json".to_owned(),
     ];
+    // Recorded on agy 1.5.25: `--conversation <result.conversation_id>` continues it.
+    if let Some(id) = resume {
+        args.push("--conversation".to_owned());
+        args.push(id.to_owned());
+    }
     // The CLI's limit inside the supervisor's, so the CLI ends the turn and says why.
     if let Some(limit) = turn.timeout.map(print_timeout).and_then(go_duration) {
         args.push("--print-timeout".to_owned());
@@ -354,12 +393,19 @@ pub fn claude(
     turn: &Turn,
 ) -> Result<CommandSpec, SpecError> {
     check_mission_len(mission)?;
+    let resume = resume_id(turn)?;
     let mut args = vec![
         "-p".to_owned(),
         "--output-format".to_owned(),
         "stream-json".to_owned(),
         "--verbose".to_owned(),
     ];
+    // Recorded on claude 2.1.340: `--resume <session_id>` continues it under the same id.
+    // Before the `--`, which the mission still follows.
+    if let Some(id) = resume {
+        args.push("--resume".to_owned());
+        args.push(id.to_owned());
+    }
     // Only valid with `-p`, which every claude worker runs.
     if turn.verifier {
         args.push("--no-session-persistence".to_owned());
@@ -646,9 +692,11 @@ pub fn preflight_spec(kind: WorkerKind, mission: &str) -> Option<Result<CommandS
         prefer_steering: false,
         extra_args: Vec::new(),
     };
-    // A limit, so `agy`'s `--print-timeout` is among the flags checked.
+    // A limit and a session, so `agy`'s `--print-timeout` and each backend's resume flag
+    // are among the flags checked.
     let turn = Turn {
         timeout: Some(Duration::from_secs(45 * 60)),
+        resume: Some("preflight-session".to_owned()),
         ..Turn::default()
     };
     match kind {
@@ -671,6 +719,7 @@ pub fn preflight_flags(kind: WorkerKind, mission: &str) -> Option<Result<Vec<Str
     let verifier_turn = Turn {
         timeout: Some(Duration::from_secs(45 * 60)),
         verifier: true,
+        resume: None,
     };
     let options = BackendOptions {
         model: Some("preflight-model".to_owned()),
@@ -952,12 +1001,106 @@ mod tests {
             output: Arc::new(Mutex::new(aftman_core::log::BoundedLog::new(64, 64))),
             activity: Arc::new(Mutex::new(None)),
             ledger: None,
+            resume: Some("sess-1".to_owned()),
         };
         let coding = Turn::of(&ctx);
         assert_eq!(coding.timeout, Some(Duration::from_secs(90)));
         assert!(!coding.verifier);
+        assert_eq!(coding.resume.as_deref(), Some("sess-1"));
         ctx.task = TaskKind::Verify;
         assert!(Turn::of(&ctx).verifier);
+    }
+
+    fn resuming(id: &str) -> Turn {
+        Turn {
+            resume: Some(id.to_owned()),
+            ..Turn::default()
+        }
+    }
+
+    #[test]
+    fn claude_resumes_a_session_and_the_mission_still_follows_the_separator()
+    -> Result<(), SpecError> {
+        // The shape recorded on claude 2.1.340 (`claude/session-resumed.jsonl`).
+        let spec = claude("--looks-like-a-flag", &opts(), &resuming("sess-0123_ab"))?;
+        let at = spec
+            .args
+            .windows(2)
+            .position(|w| w == ["--resume", "sess-0123_ab"])
+            .ok_or(SpecError::EmptyTemplate)?;
+        let separator = spec.args.iter().position(|a| a == "--");
+        assert!(Some(at) < separator, "{:?}", spec.args);
+        assert_eq!(separator, Some(spec.args.len() - 2));
+        assert_eq!(
+            spec.args.last().map(String::as_str),
+            Some("--looks-like-a-flag")
+        );
+        // A fresh turn passes no resume flag at all.
+        let fresh = claude("m", &opts(), &Turn::default())?;
+        assert!(!fresh.args.iter().any(|a| a == "--resume"));
+        Ok(())
+    }
+
+    #[test]
+    fn agy_continues_a_conversation_by_its_id() -> Result<(), SpecError> {
+        // The shape recorded on agy 1.5.25 (`agy/session-resumed.jsonl`).
+        let spec = agy("again", &opts(), &resuming("conv_42"))?;
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|w| w == ["--conversation", "conv_42"]),
+            "{:?}",
+            spec.args
+        );
+        assert_eq!(spec.args.first().map(String::as_str), Some("--print=again"));
+        let fresh = agy("m", &opts(), &Turn::default())?;
+        assert!(!fresh.args.iter().any(|a| a == "--conversation"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_session_id_is_checked_again_where_it_becomes_an_argument() {
+        // The runtime passes only ids the decoder accepted; this does not trust that.
+        for bad in [
+            "",
+            "-rf",
+            "a b",
+            "../x",
+            "x\n--model",
+            "x=y",
+            &"a".repeat(129),
+        ] {
+            let turn = resuming(bad);
+            assert_eq!(
+                claude("m", &opts(), &turn).err(),
+                Some(SpecError::InvalidSessionId),
+                "{bad:?}"
+            );
+            assert_eq!(
+                agy("m", &opts(), &turn).err(),
+                Some(SpecError::InvalidSessionId),
+                "{bad:?}"
+            );
+        }
+        // The refusal does not echo what the worker's stream said.
+        assert!(!SpecError::InvalidSessionId.to_string().contains("-rf"));
+    }
+
+    #[test]
+    fn a_verifier_never_resumes_a_session() {
+        let turn = Turn {
+            verifier: true,
+            resume: Some("sess-1".to_owned()),
+            ..Turn::default()
+        };
+        assert_eq!(
+            claude("m", &opts(), &turn).err(),
+            Some(SpecError::VerifierResume)
+        );
+        assert_eq!(
+            agy("m", &opts(), &turn).err(),
+            Some(SpecError::VerifierResume)
+        );
     }
 
     #[test]
@@ -984,6 +1127,7 @@ mod tests {
             "-p",
             "--permission-mode",
             "--model",
+            "--resume",
             "--no-session-persistence",
         ] {
             assert!(
@@ -995,6 +1139,7 @@ mod tests {
             .expect("agy has a one-shot spec")
             .expect("it builds");
         assert!(agy.contains(&"--print-timeout".to_owned()), "{agy:?}");
+        assert!(agy.contains(&"--conversation".to_owned()), "{agy:?}");
         let pi = preflight_flags(WorkerKind::Pi, "preflight")
             .expect("pi has a one-shot spec")
             .expect("it builds");

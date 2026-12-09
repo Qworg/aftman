@@ -85,6 +85,7 @@ pub struct RunConfig {                  // resolved for one run; env/config merg
     pub max_assessments: u32,           // default 400
     pub steering_enabled: bool,
     pub max_steers_per_worker: u32,     // default 1
+    pub resume_on_retry: bool,          // default false; --resume-on-retry; 04-workers.md §2.1
 }
 
 pub enum FactoryStatus {
@@ -118,6 +119,15 @@ pub struct WorkerRecord {
     pub activity: Option<StreamActivity>, // decoded structured stream; None if the backend has none
     pub steers: Vec<SteerRecord>,
     pub artifact_ref: Option<String>,   // herdr pane id / agent name, for the surface
+    pub resume: Option<RetryContinuity>, // a Retry's coding worker only; see below
+}
+
+// How a retry's coding worker began (04-workers.md §2.1). Names a worker, never the
+// backend's session id, which stays on the earlier worker's `activity`.
+pub enum RetryContinuity { Resumed { from: WorkerId }, Fresh { reason: FreshStart } }
+pub enum FreshStart {
+    Disabled, BackendCannotResume, NoPreviousWorker, PreviousWasVerifier,
+    DifferentBackend, NoSessionId,
 }
 ```
 
@@ -950,6 +960,7 @@ pub trait Worker: Send + Sync {
     fn kind(&self) -> WorkerKind;
     fn supports_steering(&self) -> bool;
     fn artifact_ref(&self) -> Option<String> { None }
+    fn can_resume(&self) -> bool { false }   // honours WorkerCtx::resume; claude and agy
 
     async fn run(&self, ctx: WorkerCtx, emit: WorkerEventSink) -> Result<WorkerOutcome>;
     async fn steer(&self, message: &str) -> Result<SteerOutcome>;
@@ -962,6 +973,7 @@ pub struct WorkerCtx {
     pub mission: String,
     pub timeout: Duration,
     pub model: Option<String>,
+    pub resume: Option<String>,          // backend session to continue; argv only, never evidence
     pub allowed_tools: Option<Vec<String>>,
     pub env: WorkerEnv,                  // scrubbed; see §10
 }

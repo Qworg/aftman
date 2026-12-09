@@ -227,6 +227,14 @@ pub struct RunConfig {
     pub max_assessments: u32,
     pub steering_enabled: bool,
     pub max_steers_per_worker: u32,
+    /// `--resume-on-retry`: a coding worker started by a `Retry` continues the backend
+    /// session of the worker it replaces, where the backend can (`claude --resume`,
+    /// `agy --conversation`). Off by default: a retry with the whole earlier context tends to
+    /// repeat the same mistake. Read by the runtime when it executes a `Retry`, never by
+    /// policy (`docs/04-workers.md` §2.1). Defaulted, so a run recorded before the field
+    /// existed loads.
+    #[serde(default)]
+    pub resume_on_retry: bool,
     /// Traffic in `docs/01-hld.md` §9.
     pub obs_diff_chars: usize,
     pub obs_tail_chars: usize,
@@ -250,6 +258,7 @@ impl Default for RunConfig {
             max_assessments: 400,
             steering_enabled: true,
             max_steers_per_worker: 1,
+            resume_on_retry: false,
             obs_diff_chars: 20_000,
             obs_tail_chars: 12_000,
             obs_events_history: 30,

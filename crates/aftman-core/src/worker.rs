@@ -163,6 +163,15 @@ pub struct WorkerCtx {
     pub mission: String,
     pub model: Option<String>,
     pub timeout: Duration,
+    /// The backend session this worker continues (`claude --resume`, `agy --conversation`),
+    /// when the runtime resumes one on a retry; `None` starts a fresh session.
+    ///
+    /// The id the previous worker's own stream reported
+    /// ([`StreamActivity::backend_session_id`]), already checked by
+    /// [`crate::activity::is_valid_session_id`]; a backend checks it again before it puts it
+    /// in argv. An argv value, never model evidence: it is not recorded anywhere but the
+    /// earlier worker's activity.
+    pub resume: Option<String>,
     /// Extra environment entries, applied after scrubbing.
     pub env: Vec<(String, String)>,
     /// Where streamed output goes.
@@ -293,6 +302,81 @@ pub struct WorkerRecord {
     /// Whether the backend can accept mid-turn input. Recorded per worker so that
     /// policy can reason about it without holding the backend object.
     pub supports_steering: bool,
+    /// For a coding worker a `Retry` started: whether it continued the session of the
+    /// worker it replaced, and if not, why. `None` for every other worker. Names the
+    /// worker, never the backend's session id. Defaulted, so a record written before the
+    /// field existed decodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<RetryContinuity>,
+}
+
+/// How a retry's coding worker began (`docs/04-workers.md` §2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "outcome")]
+pub enum RetryContinuity {
+    /// It continued the backend session of worker `from`.
+    Resumed { from: WorkerId },
+    /// It started a fresh session, for `reason`.
+    Fresh { reason: FreshStart },
+}
+
+impl RetryContinuity {
+    /// One line for a surface: `resumed from <worker>` or `fresh: <reason>`.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Resumed { from } => format!("resumed the session of worker {from}"),
+            Self::Fresh { reason } => format!("fresh session ({})", reason.describe()),
+        }
+    }
+}
+
+/// Why a retry's coding worker did not continue an earlier session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FreshStart {
+    /// `--resume-on-retry` is off for this run, which is the default.
+    Disabled,
+    /// This backend keeps no session aftman can continue (`pi`, which runs `--no-session`;
+    /// `generic`; the simulation).
+    BackendCannotResume,
+    /// No worker ran before this retry.
+    NoPreviousWorker,
+    /// The worker the retry replaces was a verifier. A verifier's session is never
+    /// continued: it is not the coding session, and it was told not to change anything.
+    PreviousWasVerifier,
+    /// The worker the retry replaces ran on another backend.
+    DifferentBackend,
+    /// The worker the retry replaces reported no session id that may be handed back.
+    NoSessionId,
+}
+
+impl FreshStart {
+    /// The wire spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::BackendCannotResume => "backend_cannot_resume",
+            Self::NoPreviousWorker => "no_previous_worker",
+            Self::PreviousWasVerifier => "previous_was_verifier",
+            Self::DifferentBackend => "different_backend",
+            Self::NoSessionId => "no_session_id",
+        }
+    }
+
+    /// The reason in words.
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::Disabled => "--resume-on-retry is off",
+            Self::BackendCannotResume => "this backend has no session to resume",
+            Self::NoPreviousWorker => "no earlier worker",
+            Self::PreviousWasVerifier => "the previous worker was a verifier",
+            Self::DifferentBackend => "the previous worker ran on another backend",
+            Self::NoSessionId => "the previous worker reported no session id",
+        }
+    }
 }
 
 impl WorkerRecord {
@@ -321,6 +405,7 @@ impl WorkerRecord {
             last_steered_at: None,
             artifact_ref: None,
             supports_steering,
+            resume: None,
         }
     }
 
@@ -375,6 +460,17 @@ pub trait Worker: Send + Sync {
     /// A surface-visible handle, for example a herdr agent name and pane id.
     fn artifact_ref(&self) -> Option<String> {
         None
+    }
+
+    /// Whether this backend can continue an earlier worker's session when
+    /// [`WorkerCtx::resume`] names one (`claude --resume`, `agy --conversation`).
+    ///
+    /// Must be accurate, like [`Worker::supports_steering`]: the runtime hands a backend a
+    /// session only when this is `true`, and otherwise records the retry as a fresh start
+    /// with the reason. A backend that ignored the id would start fresh while the record
+    /// said it resumed.
+    fn can_resume(&self) -> bool {
+        false
     }
 
     /// Run the agent to completion, streaming bounded output and signalling the

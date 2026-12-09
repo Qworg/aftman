@@ -602,6 +602,13 @@ impl Worker for SubprocessWorker {
         self.steering_available()
     }
 
+    /// `claude` and `agy` built per run continue a session `WorkerCtx::resume` names; a
+    /// fixed argv cannot take one, so it never claims to.
+    fn can_resume(&self) -> bool {
+        matches!(self.source, SpecSource::Backend { .. })
+            && matches!(self.kind, WorkerKind::Claude | WorkerKind::Agy)
+    }
+
     async fn run(
         &self,
         ctx: WorkerCtx,
@@ -868,6 +875,7 @@ mod tests {
             output,
             activity: Arc::new(Mutex::new(None)),
             ledger: None,
+            resume: None,
         }
     }
 
@@ -1461,6 +1469,23 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push("clear".into());
         }
+    }
+
+    #[test]
+    fn only_claude_and_agy_built_per_run_say_they_can_resume() {
+        let dir = std::env::temp_dir();
+        for (kind, expected) in [
+            (WorkerKind::Claude, true),
+            (WorkerKind::Agy, true),
+            (WorkerKind::Pi, false),
+            (WorkerKind::Generic, false),
+        ] {
+            let worker = SubprocessWorker::backend(kind, BackendOptions::default(), dir.clone());
+            assert_eq!(worker.can_resume(), expected, "{kind:?}");
+        }
+        // A fixed argv cannot take a session id, so it never claims to.
+        let fixed = SubprocessWorker::new(WorkerKind::Claude, spec("true"));
+        assert!(!fixed.can_resume());
     }
 
     fn generic_worker(template: &str, mission_dir: &std::path::Path) -> SubprocessWorker {

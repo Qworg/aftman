@@ -2940,6 +2940,7 @@ impl FactoryRuntime {
             mission,
             model: self.deps.config.worker_model.clone(),
             timeout: self.deps.config.worker_timeout,
+            resume: None,
             // The client's allowlisted environment, so the worker finds the toolchain the
             // operator is actually using. `worker_environment` scrubs it again.
             env: self

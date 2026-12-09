@@ -654,6 +654,13 @@ worker, so this must be decided up front, not discovered at runtime.
 mode = "sandboxed"     # sandboxed | auto-approve | interactive
 ```
 
+**Status (M8): the posture is chosen per run, not in `config.toml`.** `[workers.permissions]`,
+`[workers.pi]` and `[workers] trust_project_config` below are design: the `[workers]` reader reads
+only `resume_on_retry` and refuses every other key as unknown (`invalid_config`,
+[02-lld.md §12](02-lld.md)). What works today is the run's own flags: `--permissions
+sandboxed|auto-approve|interactive` (the run request's `permissions`) and `--external-sandbox`
+(its `external_sandbox`).
+
 ### 8.1 Per-backend permission mapping
 
 There is no single `--sandbox` flag the three CLIs share. `mode` is a *posture* that each backend
@@ -670,10 +677,14 @@ pretending:
 trust of *project-local files* (AGENTS.md, extensions, skills), not tool permissions. So `sandboxed`
 cannot be honoured for `pi` by a CLI flag, and aftman does not silently degrade:
 
-- with `mode = "sandboxed"` and `--worker pi`, startup **fails** with guidance, unless the operator
-  either sets `[workers.pi] sandbox = "container"` to assert that isolation is provided externally
-  (container, VM, or throwaway checkout), or explicitly moves to `mode = "auto-approve"` and sets
-  `AFTMAN_ACK_UNSANDBOXED=1`;
+- with `--permissions sandboxed` (the default) and `--worker pi`, startup **fails** with guidance
+  (`SpecError::SandboxNotExpressible`), unless the operator either passes `--external-sandbox` to
+  assert that isolation is provided externally (container, VM, or throwaway checkout), or
+  explicitly moves to `--permissions auto-approve` and sets `AFTMAN_ACK_UNSANDBOXED=1` in the
+  environment of the client that starts the run. The design's `[workers.pi] sandbox = "container"`
+  would be the configuration-file form of `--external-sandbox`; it is refused today, and the
+  refusal's guidance names only the flag
+  (`pi_with_sandboxed_is_refused_rather_than_silently_downgraded`);
 - this is the honest failure mode. Passing a flag `pi` does not have would crash on launch; passing
   nothing would leave a headless daemon with an unpinned permission posture and no record of it.
 
@@ -686,8 +697,9 @@ project settings, `agy` projects. Aftman does not load it:
 - `agy` and `claude` are not passed `--add-dir` for paths outside the repository, and any
   project-config trust flag is left off.
 
-`[workers] trust_project_config = true` opts back in, is recorded in `meta.json`, and prints a
-warning. This addresses the same threat as [08-security.md §10](08-security.md) item 2 (a malicious
+There is no opt-in today. The design's `[workers] trust_project_config = true` would opt back in,
+be recorded in `meta.json`, and print a warning; until it is built it is refused as an unknown key
+([02-lld.md §12](02-lld.md)), so project-local agent configuration is never loaded. This addresses the same threat as [08-security.md §10](08-security.md) item 2 (a malicious
 repository) one step earlier: instead of noticing drift after the agent has acted, the agent's
 project-local extensions are never loaded.
 

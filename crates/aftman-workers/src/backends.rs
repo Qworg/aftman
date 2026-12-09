@@ -239,8 +239,9 @@ pub enum SpecError {
     #[error(
         "`{kind}` cannot express `sandboxed`: it has no sandbox flag and no \
          tool-permission flag, so aftman will not claim to have restricted it. Either \
-         provide isolation externally and set workers.{kind}.sandbox = 'container', or \
-         accept permissions = 'auto-approve' (and set AFTMAN_ACK_UNSANDBOXED=1)."
+         provide isolation externally (a container, VM or throwaway checkout) and say so \
+         with `--external-sandbox`, or accept `--permissions auto-approve` (which needs \
+         AFTMAN_ACK_UNSANDBOXED=1 in the environment of the client that starts the run)."
     )]
     SandboxNotExpressible { kind: String },
 
@@ -1431,10 +1432,15 @@ mod tests {
             matches!(error, SpecError::SandboxNotExpressible { .. }),
             "{error:?}"
         );
-        // The message tells the operator exactly what to do instead.
+        // The message tells the operator exactly what to do instead, and only what works
+        // today: the `[workers]` reader refuses `workers.pi.sandbox` as an unknown key, so
+        // naming it sent the operator from one refusal to another.
         let message = error.to_string();
-        assert!(message.contains("sandbox = 'container'"), "{message}");
-        assert!(message.contains("auto-approve"), "{message}");
+        assert!(message.contains("--external-sandbox"), "{message}");
+        assert!(message.contains("--permissions auto-approve"), "{message}");
+        assert!(message.contains("AFTMAN_ACK_UNSANDBOXED=1"), "{message}");
+        assert!(!message.contains("workers."), "{message}");
+        assert!(!message.contains("sandbox = "), "{message}");
         Ok(())
     }
 

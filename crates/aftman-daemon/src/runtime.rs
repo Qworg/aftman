@@ -254,6 +254,10 @@ pub const WORKER_OUTPUT_EVENT_CAP_BYTES: usize = 8_192;
 struct Loop {
     worker: Option<WorkerHandle>,
     last_directive: Option<Directive>,
+    /// The reason of the `Stop` the last applied directive was, if that `Stop` ended a
+    /// worker that was still running. A `Stop` that found the worker already finished, or
+    /// no worker at all, ended no turn and leaves this `None` (`docs/04-workers.md` §2.1).
+    stopped_running: Option<String>,
     assessments: u32,
     skipped: u32,
     next_assessment_at: tokio::time::Instant,
@@ -344,6 +348,7 @@ impl Loop {
         Self {
             worker: None,
             last_directive: None,
+            stopped_running: None,
             assessments: 0,
             skipped: 0,
             next_assessment_at: now,
@@ -1332,6 +1337,7 @@ impl FactoryRuntime {
                 .await?;
                 state.last_directive = Some(selected.clone());
                 ls.last_directive = Some(selected);
+                ls.stopped_running = None;
                 // The observation has changed, so the digest must not suppress the
                 // re-assessment.
                 ls.last_digest = None;
@@ -1342,12 +1348,21 @@ impl FactoryRuntime {
             }
 
             let workers_before = state.counters.workers_run;
-            // The reason policy stopped the worker last cycle, if it did: a `Retry` that
-            // resumes that worker's session carries it as guidance, which is how a `Steer` a
-            // non-steerable backend could not take reaches the agent (`docs/04-workers.md`
-            // §2.1). Policy's text, never worker output.
-            let stopped_because = match &ls.last_directive {
-                Some(Directive::Stop { reason }) => Some(reason.clone()),
+            // The reason policy stopped the worker last cycle, if that `Stop` ended a running
+            // worker: a `Retry` that resumes that worker's session carries it as guidance,
+            // which is how a `Steer` a non-steerable backend could not take reaches the agent
+            // (`docs/04-workers.md` §2.1). Policy's text, never worker output.
+            let stopped_because = ls.stopped_running.take();
+            // The worker this directive may end, if it is still running as far as the record
+            // knows; whether a `Stop` ended it is read from the record afterwards.
+            let running = ls.worker.as_ref().map(|handle| handle.id).filter(|id| {
+                state
+                    .workers
+                    .iter()
+                    .any(|w| w.id == *id && w.status.is_running())
+            });
+            let stop_reason = match &selected {
+                Directive::Stop { reason } => Some(reason.clone()),
                 _ => None,
             };
             ls.worker = self
@@ -1361,6 +1376,15 @@ impl FactoryRuntime {
                     stopped_because.as_deref(),
                 )
                 .await?;
+            // Terminated by this `Stop` (status `Stopped`), not folded as finished on its own.
+            ls.stopped_running = stop_reason.filter(|_| {
+                running.is_some_and(|id| {
+                    state
+                        .workers
+                        .iter()
+                        .any(|w| w.id == id && w.status == WorkerStatus::Stopped)
+                })
+            });
             // A worker started: what every command provider measured was the tree before it,
             // and may no longer hold. The next `Finish` is provisional again, so the
             // `before_finish` providers run again before it (`docs/06-ensemble.md` §6.1, item
@@ -4010,13 +4034,16 @@ fn resume_reason(text: &str) -> String {
 ///
 /// A new turn in a conversation that already holds the job and everything the previous
 /// turn did, so it is not the code mission again: that would restate, as if new, a task the
-/// agent has already worked on. It says that the supervisor ended the previous turn and
-/// why (policy's reason for the retry), re-anchors on the job verbatim, and tells the agent
+/// agent has already worked on. It says that the previous turn has ended and why the
+/// supervisor is continuing (policy's reason for the retry) — not that the supervisor ended
+/// it, which is untrue when the worker finished or failed on its own — re-anchors on the job
+/// verbatim, and tells the agent
 /// to look at the tree as it is now rather than as its own history says. Assembled
 /// deterministically and stored verbatim, like every mission (`docs/04-workers.md` §2.1).
 ///
-/// `stopped_because` is the reason of the `Stop` policy selected the cycle before, when it
-/// did. For a backend with no live input channel that `Stop` is what a `Steer` became
+/// `stopped_because` is the reason of the `Stop` policy selected the cycle before, when
+/// that `Stop` ended the worker while it was running; never for one that found it already
+/// finished, so the line is true when present. For a backend with no live input channel that `Stop` is what a `Steer` became
 /// (`docs/05-responsibilities.md` §6.5), and its reason is what the steer would have said:
 /// carried here as guidance, it is the "stop, then resume with guidance" doc 04 §5
 /// promises.
@@ -4030,8 +4057,8 @@ pub fn resume_mission(job: &Job, retry_reason: &str, stopped_because: Option<&st
         )
     });
     format!(
-        "The supervisor ended your previous turn in this session and is continuing it with \
-         this one.\n\n\
+        "Your previous turn in this session has ended, and the supervisor is continuing the \
+         session with this one.\n\n\
          Why: {}\n{guidance}\n\
          The job has not changed; it is repeated below. Before you continue, look at the \
          repository at {} as it is now: do not assume that what your previous turn changed or \
@@ -4288,7 +4315,14 @@ mod tests {
     fn the_resumed_mission_is_a_new_turn_anchored_on_the_job() {
         let mission = resume_mission(&job(), "active worker appears stuck", None);
         assert!(!mission.contains("Guidance"), "{mission}");
-        assert!(mission.contains("ended your previous turn"), "{mission}");
+        assert!(
+            mission.contains("Your previous turn in this session has ended"),
+            "{mission}"
+        );
+        assert!(
+            !mission.contains("supervisor ended"),
+            "not claimed: {mission}"
+        );
         assert!(
             mission.contains("Why: active worker appears stuck"),
             "{mission}"

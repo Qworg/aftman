@@ -64,6 +64,10 @@ impl Clock for TokioClock {
 struct StuckFirst {
     starts: Arc<AtomicUsize>,
     states: Mutex<Vec<Value>>,
+    /// When set, the first worker finishes on its own while the model is being asked about
+    /// it: policy decides from the view it was shown (a running worker), and the `Stop` it
+    /// selects finds the worker already done.
+    finish_first: Option<Arc<Notify>>,
 }
 
 #[async_trait]
@@ -80,6 +84,11 @@ impl DecisionModel for StuckFirst {
             .unwrap_or_else(|e| e.into_inner())
             .push(state.clone());
         let stuck = if self.starts.load(Ordering::SeqCst) == 1 {
+            if let Some(finish) = &self.finish_first {
+                finish.notify_one();
+                // Long enough, in virtual time, for the worker task to report its outcome.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             0.99
         } else {
             0.02
@@ -129,6 +138,8 @@ struct SessionWorker {
     starts: Arc<AtomicUsize>,
     started: Mutex<Vec<Started>>,
     kill: Notify,
+    /// Ends a worker as `Completed`, as one that finished on its own.
+    finish: Arc<Notify>,
 }
 
 impl SessionWorker {
@@ -185,10 +196,12 @@ impl Worker for SessionWorker {
         // Counted only once the session is visible, so the model's view and the record agree.
         self.starts.fetch_add(1, Ordering::SeqCst);
         sink.activity();
-        self.kill.notified().await;
-        Ok(WorkerOutcome::Terminated {
-            reason: TerminateReason::Stopped,
-        })
+        tokio::select! {
+            () = self.kill.notified() => Ok(WorkerOutcome::Terminated {
+                reason: TerminateReason::Stopped,
+            }),
+            () = self.finish.notified() => Ok(WorkerOutcome::Completed),
+        }
     }
 
     async fn steer(&self, _message: &str) -> Result<SteerOutcome, WorkerError> {
@@ -219,15 +232,29 @@ async fn retried(
     resume_on_retry: bool,
     first_session: Option<&str>,
 ) -> Result<Retried, Box<dyn std::error::Error>> {
+    retried_with(kind, resumable, resume_on_retry, first_session, false).await
+}
+
+/// [`retried`], optionally with the first worker finishing on its own just before the
+/// `Stop` that was meant for it is applied.
+async fn retried_with(
+    kind: WorkerKind,
+    resumable: bool,
+    resume_on_retry: bool,
+    first_session: Option<&str>,
+    finish_first: bool,
+) -> Result<Retried, Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let repo: PathBuf = dir.path().join("repo");
     std::fs::create_dir_all(&repo)?;
     let store: Arc<dyn RunStore> = Arc::new(FileRunStore::new(dir.path().join("state")));
     let sink = Arc::new(VecSink::new());
     let starts = Arc::new(AtomicUsize::new(0));
+    let finish = Arc::new(Notify::new());
     let model = Arc::new(StuckFirst {
         starts: Arc::clone(&starts),
         states: Mutex::new(Vec::new()),
+        finish_first: finish_first.then(|| Arc::clone(&finish)),
     });
     let worker = Arc::new(SessionWorker {
         kind,
@@ -236,6 +263,7 @@ async fn retried(
         starts: Arc::clone(&starts),
         started: Mutex::new(Vec::new()),
         kill: Notify::new(),
+        finish,
     });
     let config = RunConfig {
         worker: kind,
@@ -363,7 +391,10 @@ async fn a_resumed_worker_is_sent_a_new_turn_not_the_mission_again() -> TestResu
     let run = retried(WorkerKind::Claude, true, true, Some(SESSION)).await?;
     let started = run.worker.started();
     let resumed = &started[1].mission;
-    assert!(resumed.contains("ended your previous turn"), "{resumed}");
+    assert!(
+        resumed.contains("Your previous turn in this session has ended"),
+        "{resumed}"
+    );
     assert!(resumed.contains(JOB), "re-anchored on the job: {resumed}");
     assert!(
         !resumed.contains("You are working in the repository"),
@@ -411,6 +442,28 @@ async fn a_steer_the_backend_could_not_take_reaches_the_resumed_worker_as_guidan
         fresh.contains("You are working in the repository"),
         "{fresh}"
     );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_ended_no_turn_is_not_reported_as_having_ended_one() -> TestResult {
+    // Policy selected `Stop` for a worker it was shown running, but the worker had finished
+    // on its own by the time the `Stop` was applied: the `Stop` ended nothing, so the
+    // resumed turn must not say "the supervisor stopped your previous turn because …".
+    let run = retried_with(WorkerKind::Claude, true, true, Some(SESSION), true).await?;
+    let selected = run.selected();
+    let stop = selected.iter().position(|d| d == "Stop");
+    let retry = selected.iter().position(|d| d == "Retry");
+    assert!(stop.is_some() && stop < retry, "{selected:?}");
+    assert_eq!(
+        run.state.workers[0].status,
+        aftman_core::job::WorkerStatus::Completed,
+        "the first worker finished on its own"
+    );
+    let resumed = &run.worker.started()[1].mission;
+    assert_eq!(run.worker.started()[1].resume.as_deref(), Some(SESSION));
+    assert!(!resumed.contains("Guidance"), "{resumed}");
+    assert!(!resumed.contains("stopped your previous turn"), "{resumed}");
     Ok(())
 }
 

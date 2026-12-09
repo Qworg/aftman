@@ -121,7 +121,8 @@ start over as it did before. The mission is a new turn (`runtime::resume_mission
 verbatim like every mission:
 
 ```text
-The supervisor ended your previous turn in this session and is continuing it with this one.
+Your previous turn in this session has ended, and the supervisor is continuing the session
+with this one.
 
 Why: <the Retry's reason, one line, at most 500 characters>
 Guidance: the supervisor stopped your previous turn because: <the Stop's reason>. Take that
@@ -139,11 +140,16 @@ You are being supervised. Report progress through normal tool use and output.
 Do not claim a test passed unless you ran it in this turn.
 ```
 
-The `Guidance` line is there only when the cycle before the retry selected a `Stop`
-(`runtime::resume_mission`'s `stopped_because`, read from the previous selected directive):
-for a non-steerable backend that `Stop` is what a `Steer` became (§2), and its reason is the
-message the steer would have delivered. Both reasons are policy's own text (a rule's), never
-worker output, and each is flattened to one line and held to 500 characters. The contract says *turn*, not
+The opening line says the previous turn *has ended*, not that the supervisor ended it: a
+retry also follows a worker that finished or failed on its own. The `Guidance` line is there
+only when the directive applied just before the retry was a `Stop` **that ended the worker while
+it was running** (`runtime::resume_mission`'s `stopped_because`, from the loop's
+`stopped_running`): the worker's record went from running to `Stopped` in applying it. A `Stop`
+that found the worker already finished — policy decided from a view in which it was running —
+or found no worker at all ended no turn, and the line is left out rather than say it did. For a
+non-steerable backend that `Stop` is what a `Steer` became (§2), and its reason is the message
+the steer would have delivered. Both reasons are policy's own text (a rule's), never worker
+output, and each is flattened to one line and held to 500 characters. The contract says *turn*, not
 *session*: in a resumed session, an earlier turn's test run is in the agent's history and is not
 evidence about the tree now. A retry that starts fresh is sent the code mission (§3.3), as before.
 

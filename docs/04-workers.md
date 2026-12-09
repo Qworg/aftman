@@ -153,7 +153,7 @@ commands relevant to supervision:
 | Command | Purpose |
 | --- | --- |
 | `{"id":"1","type":"prompt","message":"<mission>"}` | Start the work |
-| `{"id":"steer-<n>","type":"steer","message":"<msg>"}` | Queue guidance into the running agent; the id is repeated in pi's answer |
+| `{"id":"steer-<uuid>","type":"steer","message":"<msg>"}` | Queue guidance into the running agent; the id, random and unguessable, is repeated in pi's answer |
 | `{"type":"follow_up","message":"<msg>"}` | Queue work for after the current run |
 | `{"type":"abort"}` | Stop the current turn |
 | `{"type":"get_state"}` | Session id, model, working directory |
@@ -185,7 +185,7 @@ reads it in stream order:
 | `success: true`, `queued`, after `agent_settled` | `Rejected` ("the agent had already settled …") |
 | `success: true`, `handled` (an input handler consumed it) | `Rejected` |
 | `success: false` | `Rejected` with pi's error |
-| none, and the session settled or its stream ended | `Rejected` (not delivered) |
+| none, and the session settled, its leader exited, or its stream ended | `Rejected` (not delivered) — the leader exiting counts even while a `setsid` descendant still holds stdout open |
 | none within 5 s, session still running | `Queued` (written, unacknowledged; logged) |
 
 A steer requested once the stream has said `agent_settled` is refused without being written.
@@ -196,6 +196,14 @@ look at the queue). `Queued` was true when it was said and is not revised; inste
 queue puts a line in the worker's output — *"the agent settled with N steering message(s) it
 had not taken; pi will not deliver them"* — so a person and a model judging the worker both see
 the guidance was lost. Queued still never means delivered.
+
+**These verdicts are advisory.** They are read from pi's stdout, which the agent's own tools can
+write to (a `bash` call can reach `/proc/$PPID/fd/1`). The steer id is a random v7 uuid, so the
+agent cannot address an answer to a steer it has not seen, and only the first answer to an id
+counts; but a worker that forges `agent_settled` or a `queue_update` can still make its steer
+read as `Rejected` or its queue as undelivered. A verdict therefore only does accounting — the
+steer budget, the record, a line in the log — and decides nothing on its own; like everything a
+worker emits, it is not evidence (§7).
 
 `SteerRecord` stores the outcome, the raw response, and the queue depth at send time. Policy may
 steer the same worker at most `max_steers_per_worker` times (default 1), because a queue that
@@ -238,7 +246,10 @@ run until `worker_timeout`. Each dialog is answered with pi's documented cancell
 which the extension receives as `undefined` (`select`/`input`/`editor`) or `false`
 (`confirm`). The worker's output gets a line naming the method and the title (one line,
 bounded) and saying aftman cancelled it, so a person reading the log and a model judging the
-worker both see that the agent was refused something it asked for. Fire-and-forget requests
+worker both see that the agent was refused something it asked for. The line is written only
+once the cancellation has been: a dialog that arrives after the input was closed (after the
+settle, or an abort) or after the session ended gets *"it could not be answered: …"* instead,
+because the output is evidence and must not state an action that did not happen. Fire-and-forget requests
 get no answer and no line. Bounded: at most 32 dialogs per session are answered
 (`rpc::MAX_DIALOG_ANSWERS`); past that one line says so and the rest are left — a dialog with
 a `timeout` resolves itself, one without stalls until `worker_timeout`. An id that is not a

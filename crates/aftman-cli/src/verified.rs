@@ -16,7 +16,7 @@
 //! The record is `<state dir>/verified-streams.json`, `0600`. It is the supervisor's own file
 //! in its own private directory; an unreadable or malformed one is treated as no record at all.
 
-use std::io::{BufRead as _, Read as _};
+use std::io::Read as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -325,6 +325,14 @@ pub fn resolve(program: &str, environment: &[(String, String)]) -> Option<PathBu
 /// background child still holding its stdout can hold a run start.
 #[must_use]
 pub fn installed_version(program: &Path, extra_env: &[(String, String)]) -> Option<String> {
+    version_within(program, extra_env, VERSION_TIMEOUT)
+}
+
+fn version_within(
+    program: &Path,
+    extra_env: &[(String, String)],
+    deadline: Duration,
+) -> Option<String> {
     let mut child = std::process::Command::new(program)
         .arg("--version")
         .env_clear()
@@ -335,20 +343,10 @@ pub fn installed_version(program: &Path, extra_env: &[(String, String)]) -> Opti
         .process_group(0)
         .spawn()
         .ok()?;
-    let stdout = child.stdout.take()?;
-    let (sender, receiver) = std::sync::mpsc::channel();
-    // The read is on its own thread so the deadline covers it: a pipe stays open for as long
-    // as any process holding it lives, not only the CLI itself.
-    std::thread::spawn(move || {
-        let mut lines = std::io::BufReader::new(stdout.take(MAX_FILE_BYTES)).lines();
-        let first: Option<String> = lines.find_map(|line| {
-            let line = line.ok()?;
-            let line = line.trim();
-            (!line.is_empty()).then(|| line.chars().take(MAX_VERSION_CHARS).collect())
-        });
-        let _ = sender.send(first);
-    });
-    let version = receiver.recv_timeout(VERSION_TIMEOUT).ok().flatten();
+    let version = child
+        .stdout
+        .take()
+        .and_then(|stdout| first_line_within(stdout, deadline));
     // The leader is not yet reaped, so its pid — the group id — cannot have been reused.
     if let Ok(pid) = i32::try_from(child.id()) {
         let _ = nix::sys::signal::killpg(
@@ -358,6 +356,62 @@ pub fn installed_version(program: &Path, extra_env: &[(String, String)]) -> Opti
     }
     let _ = child.wait();
     version
+}
+
+/// The first non-empty line of `stdout`, waiting at most `deadline` for it.
+///
+/// Read on the calling thread, with every wait bounded by `poll`, and the pipe is closed when
+/// this returns. A pipe stays open for as long as any process holding it lives, and a
+/// descendant that left the CLI's group with `setsid` survives the group kill: a blocking read
+/// on a thread of its own (an earlier revision) met the deadline but left that thread parked on
+/// the pipe until the descendant exited — one leaked thread per run start.
+fn first_line_within(mut stdout: std::process::ChildStdout, deadline: Duration) -> Option<String> {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    use std::os::fd::AsFd as _;
+
+    let until = std::time::Instant::now() + deadline;
+    let mut pending: Vec<u8> = Vec::new();
+    let mut consumed: u64 = 0;
+    let mut chunk = [0u8; 4096];
+    loop {
+        while let Some(end) = pending.iter().position(|&byte| byte == b'\n') {
+            let line: Vec<u8> = pending.drain(..=end).collect();
+            if let Some(version) = version_line(&line) {
+                return Some(version);
+            }
+        }
+        if consumed >= MAX_FILE_BYTES {
+            return None;
+        }
+        let left = until.checked_duration_since(std::time::Instant::now())?;
+        let timeout = PollTimeout::try_from(left).unwrap_or(PollTimeout::MAX);
+        let mut fds = [PollFd::new(stdout.as_fd(), PollFlags::POLLIN)];
+        match poll(&mut fds, timeout) {
+            // The deadline passed with nothing to read.
+            Ok(0) => return None,
+            Ok(_) => {}
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => return None,
+        }
+        // Readable (or hung up), so this read does not block.
+        match stdout.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                consumed += read as u64;
+                pending.extend_from_slice(&chunk[..read]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    // End of output: a last line without a newline still counts.
+    version_line(&pending)
+}
+
+/// A version line, trimmed and bounded; `None` for a blank or non-UTF-8 line.
+fn version_line(line: &[u8]) -> Option<String> {
+    let line = std::str::from_utf8(line).ok()?.trim();
+    (!line.is_empty()).then(|| line.chars().take(MAX_VERSION_CHARS).collect())
 }
 
 #[cfg(test)]
@@ -619,6 +673,47 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(installed_version(&program, &[]), None);
         assert!(started.elapsed() < std::time::Duration::from_secs(15));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nothing_is_left_reading_after_the_deadline() -> TestResult {
+        // A descendant that left the CLI's process group with `setsid` survives the group
+        // kill and keeps stdout open. The answer is still "unknown" at the deadline; what must
+        // not survive is a reader still holding the pipe — a leaked thread, one per run start.
+        // The descendant writes after the deadline: to a pipe someone still reads, the write
+        // succeeds; to one nobody holds, it fails with EPIPE.
+        let dir = tempfile::tempdir()?;
+        let marker = dir.path().join("late-write");
+        let program = script(
+            dir.path(),
+            "pi",
+            &format!(
+                "setsid sh -c 'trap \"\" PIPE; sleep 2; if /bin/echo late 2>/dev/null; then \
+                 echo held > \"$0\"; else echo closed > \"$0\"; fi' '{}' &\nsleep 60",
+                marker.display()
+            ),
+        )?;
+        assert_eq!(
+            super::version_within(&program, &[], std::time::Duration::from_secs(1)),
+            None
+        );
+        let mut seen = String::new();
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&marker)
+                && !text.is_empty()
+            {
+                seen = text;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(
+            seen.trim(),
+            "closed",
+            "something still held the CLI's stdout after the deadline"
+        );
         Ok(())
     }
 }

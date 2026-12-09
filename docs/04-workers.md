@@ -578,7 +578,10 @@ interrupt → wait terminate_grace (5s) → kill process group
    that executable still reports the recorded `--version`. The path is canonical (symlinks
    resolved), so the same `pi` reached through a version manager's per-shell symlink directory
    (fnm's `fnm_multishells/…/bin`) is one file from every shell. The run then starts it by that
-   canonical path, so the file checked is the file run. The probe records a turn only if it
+   canonical path, so the file checked is the file run. `--version` is read within a 10 s
+   deadline, and nothing of the reading outlives it: the CLI's process group is killed and the
+   pipe closed, so a descendant that left the group with `setsid` and still holds stdout costs
+   no parked thread (`installed_version`). The probe records a turn only if it
    decoded, said `agent_settled` without `aborted`, and exited 0 once its input closed
    (`crates/aftman-cli/src/verified.rs`). With no record, nothing is looked up or run. A record
    in the format an earlier aftman wrote — before it named the executable — cannot be honoured,

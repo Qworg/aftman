@@ -467,13 +467,18 @@ impl StreamDecoder {
                     .get("is_error")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                self.activity.terminal_status = Some(
-                    event
-                        .get("subtype")
-                        .and_then(Value::as_str)
-                        .unwrap_or(if is_error { "error" } else { "success" })
-                        .to_owned(),
-                );
+                // `is_error` wins. Recorded on claude 2.1.340: a run against a model that does
+                // not exist ends `"subtype":"success"` with `"is_error":true`, so the subtype
+                // alone reported a failed run as a successful one. An `error_*` subtype is kept
+                // as claude's own, more specific, word for the failure.
+                let subtype = event.get("subtype").and_then(Value::as_str);
+                let status = match (is_error, subtype) {
+                    (true, Some(subtype)) if subtype.starts_with("error") => subtype,
+                    (true, _) => "error",
+                    (false, Some(subtype)) => subtype,
+                    (false, None) => "success",
+                };
+                self.activity.terminal_status = Some(status.to_owned());
                 if let Some(usage) = event.get("usage") {
                     self.activity.usage = Some(StreamUsage {
                         input_tokens: usage.get("input_tokens").and_then(Value::as_u64),
@@ -564,6 +569,9 @@ mod tests {
     const AGY_RESUMED: &str = include_str!("../tests/fixtures/agy/session-resumed.jsonl");
     const CLAUDE_FIRST: &str = include_str!("../tests/fixtures/claude/session-first.jsonl");
     const CLAUDE_RESUMED: &str = include_str!("../tests/fixtures/claude/session-resumed.jsonl");
+    /// `claude --model no-such-model`: exit 1, and a `result` that says `"subtype":"success"`
+    /// and `"is_error":true` at once.
+    const CLAUDE_FAILED: &str = include_str!("../tests/fixtures/claude/failed-bad-model.jsonl");
 
     /// No line of the readable log may carry a terminal escape or raw JSON envelope.
     fn assert_readable(lines: &[String]) {
@@ -817,6 +825,25 @@ mod tests {
     }
 
     // ---- claude ------------------------------------------------------------
+
+    #[test]
+    fn a_claude_result_with_is_error_is_a_failure_whatever_its_subtype() {
+        // Recorded on claude 2.1.340: a run against a model that does not exist ends with a
+        // `result` whose `subtype` is "success" and whose `is_error` is true. Taking the
+        // subtype reported a failed run as a successful one.
+        let (_, activity) = decode_all(WorkerKind::Claude, CLAUDE_FAILED);
+        assert_eq!(activity.terminal_status.as_deref(), Some("error"));
+
+        // A successful run is still "success".
+        let (_, activity) = decode_all(WorkerKind::Claude, CLAUDE_FIRST);
+        assert_eq!(activity.terminal_status.as_deref(), Some("success"));
+        // And an error subtype is kept as claude's own, more specific, word.
+        let (_, activity) = decode_all(
+            WorkerKind::Claude,
+            "{\"type\":\"result\",\"subtype\":\"error_max_turns\",\"is_error\":true}\n",
+        );
+        assert_eq!(activity.terminal_status.as_deref(), Some("error_max_turns"));
+    }
 
     #[test]
     fn claude_recorded_sessions_yield_prose_tools_and_cost() {

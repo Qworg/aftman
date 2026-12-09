@@ -248,8 +248,13 @@ The stdout schema of `stream-json` is verified against a recording
 bookkeeping rather than agent activity and are deliberately not rendered, so a log does not read as
 though the agent did something when the CLI was merely signing in. Claude reports
 cumulative-input usage per turn rather than a run total, so the last turn's counts are kept and not
-summed. There is no recorded fixture for a *failed* claude run, so that path is still only gated by
-`aftman doctor --worker claude --probe`.
+summed.
+
+A *failed* claude run is recorded too (`claude/failed-bad-model.jsonl`, claude 2.1.340, `--model`
+naming a model that does not exist, exit 1), and it showed that `result.subtype` cannot be trusted
+on its own: the run ended `"subtype":"success"` **and** `"is_error":true`, with
+`terminal_reason: "api_error"` and `api_error_status: 404`. `is_error: true` wins: the terminal
+status is then the subtype only when it is an `error_*` one, and `error` otherwise.
 
 ## 6. The verifier is a worker
 

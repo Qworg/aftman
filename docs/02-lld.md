@@ -1386,7 +1386,11 @@ with `deny_unknown_fields`), and compiled defaults for the remaining sections: `
 `ObsCaps::default()`, `[runtime]` is `RunConfig::default()`, `[jev.budget]` is the budget module's
 constants. `[jev]`, `[jev.budget]`, `[obs]`, `[runtime]` and `[herdr]`, and every `[workers]` key
 but `resume_on_retry`, are **designed but not yet read**, and are refused if present rather than
-silently ignored. `aftman doctor` prints `[workers] resume_on_retry` under `retries`.
+silently ignored. `aftman doctor` prints `[workers] resume_on_retry` under `retries`. A
+`config.toml` that is not TOML at all is one error about the file, with its line
+(`FactoryError::Syntax`), from whichever run-factory reader meets it first, never an error in a
+table that reader wanted; `doctor` shows it once, under `ensemble`, and says `not read` under
+`retries`.
 
 ## 13. Logging and observability
 

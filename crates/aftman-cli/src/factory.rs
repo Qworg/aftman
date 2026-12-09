@@ -90,6 +90,9 @@ pub enum FactoryError {
     },
     #[error("loading command evidence providers: {0}")]
     Evidence(String),
+    /// `config.toml` is not TOML at all: the file's error, not any one table's.
+    #[error("{}: not valid TOML: {message}", path.display())]
+    Syntax { path: PathBuf, message: String },
     #[error("{}: [ensemble]: {message}", path.display())]
     Ensemble { path: PathBuf, message: String },
     #[error("{}: [workers]: {message}", path.display())]
@@ -730,20 +733,53 @@ pub fn load_evidence_from(path: Option<&Path>) -> Result<EvidencePlan, FactoryEr
 /// not read, or holds a value `EnsembleSettings::validate` refuses. The message names the
 /// file and the key.
 pub fn load_ensemble_from(path: Option<&Path>) -> Result<EnsembleSettings, FactoryError> {
-    let Some(path) = path else {
+    let Some((path, source)) = read_config_toml(path)? else {
         return Ok(EnsembleSettings::default());
     };
+    EnsembleSettings::from_config_toml(&source).map_err(|e| FactoryError::Ensemble {
+        path: path.to_owned(),
+        message: e.to_string(),
+    })
+}
+
+/// `config.toml`'s text, if the file exists, once it is known to be TOML.
+///
+/// Every table reader starts here, so a syntax error anywhere in the file is reported as
+/// the file's ([`FactoryError::Syntax`], with its line), not as an error in whichever table
+/// the reader happened to want.
+fn read_config_toml(path: Option<&Path>) -> Result<Option<(&Path, String)>, FactoryError> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
     if !path.is_file() {
-        return Ok(EnsembleSettings::default());
+        return Ok(None);
     }
     let source = std::fs::read_to_string(path).map_err(|source| FactoryError::Read {
         path: path.to_owned(),
         source,
     })?;
-    EnsembleSettings::from_config_toml(&source).map_err(|e| FactoryError::Ensemble {
-        path: path.to_owned(),
-        message: e.to_string(),
-    })
+    if let Err(error) = toml::from_str::<toml::Table>(&source) {
+        let line = error
+            .span()
+            .map(|span| {
+                let at = span.start.min(source.len());
+                let before = source.get(..at).unwrap_or_default();
+                format!("line {}: ", before.matches('\n').count() + 1)
+            })
+            .unwrap_or_default();
+        return Err(FactoryError::Syntax {
+            path: path.to_owned(),
+            message: format!(
+                "{line}{}",
+                error
+                    .message()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+        });
+    }
+    Ok(Some((path, source)))
 }
 
 /// Load the `[workers]` table from `config.toml`, if the file exists.
@@ -752,16 +788,9 @@ pub fn load_ensemble_from(path: Option<&Path>) -> Result<EnsembleSettings, Facto
 /// A file that cannot be read, is not valid TOML, or whose `[workers]` table holds a key
 /// this release does not read. The message names the file and the key.
 pub fn load_workers_from(path: Option<&Path>) -> Result<WorkerSettings, FactoryError> {
-    let Some(path) = path else {
+    let Some((path, source)) = read_config_toml(path)? else {
         return Ok(WorkerSettings::default());
     };
-    if !path.is_file() {
-        return Ok(WorkerSettings::default());
-    }
-    let source = std::fs::read_to_string(path).map_err(|source| FactoryError::Read {
-        path: path.to_owned(),
-        source,
-    })?;
     let file: WorkersFile = toml::from_str(&source).map_err(|e| FactoryError::Workers {
         path: path.to_owned(),
         message: e.message().to_owned(),
@@ -1123,6 +1152,28 @@ mod tests {
         let path = dir.path().join("config.toml");
         std::fs::write(&path, text).unwrap();
         (dir, path)
+    }
+
+    #[test]
+    fn a_file_that_is_not_toml_is_one_file_level_error_from_either_loader() {
+        // The syntax error is in `[ensemble]`; neither loader may blame its own table.
+        let (_d, path) = config_file("[ensemble]\nenabled = tru\n");
+        for error in [
+            load_workers_from(Some(&path)).unwrap_err(),
+            load_ensemble_from(Some(&path)).unwrap_err(),
+        ] {
+            assert!(matches!(error, FactoryError::Syntax { .. }), "{error:?}");
+            let text = error.to_string();
+            assert!(text.contains("not valid TOML"), "{text}");
+            assert!(text.contains("line 2"), "{text}");
+            assert!(!text.contains("[workers]"), "{text}");
+            assert!(!text.contains("[ensemble]:"), "{text}");
+            assert!(!text.contains('\n'), "one line: {text}");
+        }
+        // A well-formed file with a bad key is still the table's error.
+        let (_d, path) = config_file("[workers]\nresume_on_retry = \"yes\"\n");
+        let error = load_workers_from(Some(&path)).unwrap_err();
+        assert!(matches!(error, FactoryError::Workers { .. }), "{error:?}");
     }
 
     #[test]

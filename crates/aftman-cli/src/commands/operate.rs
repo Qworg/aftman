@@ -331,6 +331,13 @@ fn retries_section(ctx: &Ctx, problems: &mut bool) -> Result<(), CliError> {
                  generic always start fresh"
             )?;
         }
+        // Already named, once, under `ensemble` above: the file's error, not this table's.
+        Err(crate::factory::FactoryError::Syntax { .. }) => {
+            outln!(
+                "  not read    the config file could not be parsed (the error is under ensemble)"
+            )?;
+            *problems = true;
+        }
         Err(error) => {
             outln!("  INVALID     {error}")?;
             *problems = true;

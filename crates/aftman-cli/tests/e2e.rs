@@ -985,6 +985,29 @@ fn doctor_shows_the_resume_on_retry_setting() {
 }
 
 #[test]
+fn doctor_names_a_config_file_that_is_not_toml_once() {
+    let sb = Sandbox::new();
+    let config = sb.dir.path().join("xdgconfig/aftman");
+    std::fs::create_dir_all(&config).expect("config dir");
+    std::fs::write(config.join("config.toml"), "[ensemble]\nenabled = tru\n").expect("config");
+    let doctor = sb.run(&["doctor"]);
+    assert_eq!(
+        doctor.stdout.matches("not valid TOML").count(),
+        1,
+        "{}",
+        doctor.stdout
+    );
+    assert!(!doctor.stdout.contains("[workers]: "), "{}", doctor.stdout);
+    let retries = doctor
+        .stdout
+        .split("\nretries\n")
+        .nth(1)
+        .and_then(|rest| rest.lines().next())
+        .unwrap_or_default();
+    assert!(retries.contains("not read"), "{}", doctor.stdout);
+}
+
+#[test]
 fn purge_responsibilities_usage_and_doctor() {
     let sb = Sandbox::new();
     let out = sb.run(&sb.run_args(&[]));

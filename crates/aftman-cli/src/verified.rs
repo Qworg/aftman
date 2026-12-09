@@ -72,15 +72,69 @@ fn path(data_dir: &Path) -> PathBuf {
     data_dir.join(FILE)
 }
 
-fn load(data_dir: &Path) -> Option<Record> {
-    let file = std::fs::OpenOptions::new()
+/// The record as an earlier aftman wrote it, before it named the executable it verified
+/// (commit 5201bbf). Read only to tell the operator why their probe no longer counts.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyRecord {
+    streams: Vec<LegacyEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyEntry {
+    shape: String,
+    // Part of the format being recognised; never used.
+    #[serde(rename = "cli_version")]
+    _cli_version: String,
+    #[serde(rename = "aftman")]
+    _aftman: String,
+}
+
+/// What is at the record's path.
+enum Loaded {
+    /// A record in the current format.
+    Current(Record),
+    /// A record in the format an earlier aftman wrote, which cannot be honoured.
+    Legacy(LegacyRecord),
+    /// Nothing, or nothing readable: treated as no record at all.
+    Absent,
+}
+
+fn read_record(data_dir: &Path) -> Loaded {
+    let Ok(file) = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
         .open(path(data_dir))
-        .ok()?;
+    else {
+        return Loaded::Absent;
+    };
     let mut text = String::new();
-    file.take(MAX_FILE_BYTES).read_to_string(&mut text).ok()?;
-    serde_json::from_str(&text).ok()
+    if file.take(MAX_FILE_BYTES).read_to_string(&mut text).is_err() {
+        return Loaded::Absent;
+    }
+    if let Ok(record) = serde_json::from_str(&text) {
+        return Loaded::Current(record);
+    }
+    serde_json::from_str(&text).map_or(Loaded::Absent, Loaded::Legacy)
+}
+
+fn load(data_dir: &Path) -> Option<Record> {
+    match read_record(data_dir) {
+        Loaded::Current(record) => Some(record),
+        Loaded::Legacy(_) | Loaded::Absent => None,
+    }
+}
+
+/// Whether the record holds a probe of `shape` in a format this aftman no longer reads.
+fn probed_in_an_older_format(data_dir: &Path, shape: Shape) -> bool {
+    match read_record(data_dir) {
+        Loaded::Legacy(record) => record
+            .streams
+            .iter()
+            .any(|entry| entry.shape == shape.as_str()),
+        Loaded::Current(_) | Loaded::Absent => false,
+    }
 }
 
 /// What a probe by this aftman verified for `shape`, if anything.
@@ -151,6 +205,13 @@ pub enum Refusal {
     )]
     NeverProbed,
     #[error(
+        "`--steer` drives `pi --mode rpc`. A probe was recorded on this machine, but by an \
+         earlier aftman, and the record's format has changed since: it does not say which `pi` \
+         executable was verified, so it cannot be honoured. Run `aftman doctor \
+         --probe-workers` again from the shell you start runs from, then retry"
+    )]
+    FormatChanged,
+    #[error(
         "`--steer` drives `pi --mode rpc`, but there is no `pi` on this run's PATH, so there is \
          nothing to compare with the one `aftman doctor --probe-workers` verified ({verified})"
     )]
@@ -190,6 +251,11 @@ pub fn require(
     installed: impl FnOnce(&Path) -> Option<String>,
 ) -> Result<Entry, Refusal> {
     let Some(entry) = verified(data_dir, shape) else {
+        // A probe the operator did run must not read as one they never ran: the remedy is the
+        // same, but "never probed" sends them looking for a mistake that is not there.
+        if probed_in_an_older_format(data_dir, shape) {
+            return Err(Refusal::FormatChanged);
+        }
         return Err(Refusal::NeverProbed);
     };
     let Some(found) = found() else {
@@ -390,6 +456,39 @@ mod tests {
             ),
         )?;
         assert_eq!(verified(dir.path(), Shape::PiRpc), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_record_in_the_format_before_cli_path_asks_for_the_probe_again() -> TestResult {
+        // The format commit 5201bbf wrote: no `cli_path`. It cannot be honoured — it does not
+        // say which file was verified — but the operator did run the probe, and being told
+        // they never had sends them looking for a mistake that is not there.
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join(FILE),
+            format!(
+                r#"{{"streams":[{{"shape":"pi-rpc","cli_version":"1.5.0","aftman":"{}"}}]}}"#,
+                env!("CARGO_PKG_VERSION")
+            ),
+        )?;
+        assert_eq!(verified(dir.path(), Shape::PiRpc), None);
+        let refused = require(
+            dir.path(),
+            Shape::PiRpc,
+            || panic!("an unusable record: nothing is looked up"),
+            |_| panic!("an unusable record: the installed CLI must not be run"),
+        );
+        assert_eq!(refused, Err(Refusal::FormatChanged));
+        let message = Refusal::FormatChanged.to_string();
+        assert!(message.contains("format has changed"), "{message}");
+        assert!(
+            message.contains("aftman doctor --probe-workers"),
+            "{message}"
+        );
+        // Probing again replaces it with a record this aftman reads.
+        record(dir.path(), Shape::PiRpc, Path::new(PI), "1.5.0")?;
+        assert!(verified(dir.path(), Shape::PiRpc).is_some());
         Ok(())
     }
 

@@ -580,7 +580,10 @@ interrupt → wait terminate_grace (5s) → kill process group
    (fnm's `fnm_multishells/…/bin`) is one file from every shell. The run then starts it by that
    canonical path, so the file checked is the file run. The probe records a turn only if it
    decoded, said `agent_settled` without `aborted`, and exited 0 once its input closed
-   (`crates/aftman-cli/src/verified.rs`). With no record, nothing is looked up or run. Run the
+   (`crates/aftman-cli/src/verified.rs`). With no record, nothing is looked up or run. A record
+   in the format an earlier aftman wrote — before it named the executable — cannot be honoured,
+   and the refusal says so (the record's format changed; re-run the probe) rather than claiming
+   no probe was ever run. Run the
    probe from the shell you start runs from: another shell whose `PATH` finds another `pi` is
    refused. The record is per state directory; a daemon with a different state directory than the
    shell that ran `doctor` will not see it, which `doctor` already reports.

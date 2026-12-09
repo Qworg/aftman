@@ -526,8 +526,8 @@ fn help_mentions(help: &str, flag: &str) -> bool {
 /// One agent CLI: present, which version, and whether it still accepts every flag aftman
 /// passes.
 ///
-/// The flag list comes from the argv the backend itself builds
-/// (`aftman_workers::backends::spec_flags`), so it cannot drift from what a run would pass —
+/// The flag list comes from the argv the backend itself builds, for every kind of turn
+/// (`aftman_workers::backends::preflight_flags`), so it cannot drift from what a run would pass —
 /// which is exactly the failure this is here to catch.
 fn worker_line(kind: WorkerKind, problems: &mut bool) -> Result<(), CliError> {
     let name = kind.as_str();
@@ -551,7 +551,11 @@ fn worker_line(kind: WorkerKind, problems: &mut bool) -> Result<(), CliError> {
         .and_then(|program| crate::verified::installed_version(&program, &[]))
         .unwrap_or_else(|| "version unknown".to_owned());
     let help = capture(&spec.program, &["--help"]).unwrap_or_default();
-    let flags = aftman_workers::backends::spec_flags(&spec.args);
+    // Every kind of turn's flags, so one only a verifier passes is checked too.
+    let flags = match aftman_workers::backends::preflight_flags(kind, "preflight") {
+        Some(Ok(flags)) => flags,
+        _ => aftman_workers::backends::spec_flags(&spec.args),
+    };
     let missing: Vec<&str> = flags
         .iter()
         .filter(|flag| !help_mentions(&help, flag))

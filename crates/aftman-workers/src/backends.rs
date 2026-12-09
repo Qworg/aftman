@@ -147,6 +147,21 @@ pub struct Turn {
     /// a little less of it as `--print-timeout` ([`print_timeout`]); `None` passes no
     /// limit to the CLI.
     pub timeout: Option<Duration>,
+    /// The worker is a verifier. `claude` then runs `--no-session-persistence`, so the
+    /// verifier's session is never written to disk: it is not the coding session, nothing
+    /// may resume it, and it must not pollute the operator's session list.
+    pub verifier: bool,
+}
+
+impl Turn {
+    /// The turn a worker's context describes.
+    #[must_use]
+    pub fn of(ctx: &aftman_core::worker::WorkerCtx) -> Self {
+        Self {
+            timeout: Some(ctx.timeout),
+            verifier: ctx.task == aftman_core::job::TaskKind::Verify,
+        }
+    }
 }
 
 /// The most headroom [`print_timeout`] keeps between the CLI's limit and the supervisor's.
@@ -338,7 +353,6 @@ pub fn claude(
     options: &BackendOptions,
     turn: &Turn,
 ) -> Result<CommandSpec, SpecError> {
-    let _ = turn;
     check_mission_len(mission)?;
     let mut args = vec![
         "-p".to_owned(),
@@ -346,6 +360,10 @@ pub fn claude(
         "stream-json".to_owned(),
         "--verbose".to_owned(),
     ];
+    // Only valid with `-p`, which every claude worker runs.
+    if turn.verifier {
+        args.push("--no-session-persistence".to_owned());
+    }
     match options.permissions {
         // Edits are the point; anything else that would prompt is denied rather than
         // blocking a daemon that nobody can answer.
@@ -631,6 +649,7 @@ pub fn preflight_spec(kind: WorkerKind, mission: &str) -> Option<Result<CommandS
     // A limit, so `agy`'s `--print-timeout` is among the flags checked.
     let turn = Turn {
         timeout: Some(Duration::from_secs(45 * 60)),
+        ..Turn::default()
     };
     match kind {
         WorkerKind::Pi => Some(Ok(pi_oneshot(mission, &options))),
@@ -638,6 +657,44 @@ pub fn preflight_spec(kind: WorkerKind, mission: &str) -> Option<Result<CommandS
         WorkerKind::Claude => Some(claude(mission, &options, &turn)),
         WorkerKind::Generic | WorkerKind::Simulated | WorkerKind::HerdrPane => None,
     }
+}
+
+/// Every flag a run may pass to `kind`, in order: the union over the turns it builds —
+/// a coding worker's and a verifier's — each with every optional flag set.
+///
+/// What `aftman doctor` checks against the installed CLI's `--help`. A flag only one kind
+/// of turn passes (`claude --no-session-persistence`, for a verifier) would otherwise be
+/// missed by a check made on one spec. `None` as for [`preflight_spec`].
+#[must_use]
+pub fn preflight_flags(kind: WorkerKind, mission: &str) -> Option<Result<Vec<String>, SpecError>> {
+    let coding = preflight_spec(kind, mission)?;
+    let verifier_turn = Turn {
+        timeout: Some(Duration::from_secs(45 * 60)),
+        verifier: true,
+    };
+    let options = BackendOptions {
+        model: Some("preflight-model".to_owned()),
+        effort: Some("medium".to_owned()),
+        permissions: PermissionMode::Sandboxed,
+        external_sandbox: true,
+        ..BackendOptions::default()
+    };
+    let verifier = match kind {
+        WorkerKind::Agy => Some(agy(mission, &options, &verifier_turn)),
+        WorkerKind::Claude => Some(claude(mission, &options, &verifier_turn)),
+        _ => None,
+    };
+    Some((|| {
+        let mut flags = spec_flags(&coding?.args);
+        if let Some(verifier) = verifier {
+            for flag in spec_flags(&verifier?.args) {
+                if !flags.contains(&flag) {
+                    flags.push(flag);
+                }
+            }
+        }
+        Ok(flags)
+    })())
 }
 
 /// The one-shot spec a live one-turn probe runs: the CLI's own defaults, no overrides.
@@ -711,8 +768,8 @@ pub fn spec_flags(args: &[String]) -> Vec<String> {
 mod tests {
     use super::{
         BackendOptions, MAX_ARG_BYTES, PRINT_TIMEOUT_HEADROOM, PermissionMode, SpecError,
-        SteerProtocol, Turn, agy, build, claude, generic, pi_oneshot, pi_rpc, preflight_spec,
-        print_timeout, probe_spec, spec_flags,
+        SteerProtocol, Turn, agy, build, claude, generic, pi_oneshot, pi_rpc, preflight_flags,
+        preflight_spec, print_timeout, probe_spec, spec_flags,
     };
     use aftman_core::job::WorkerKind;
     use std::time::Duration;
@@ -800,6 +857,7 @@ mod tests {
         // by the supervisor with nothing said.
         let turn = Turn {
             timeout: Some(Duration::from_secs(45 * 60)),
+            ..Turn::default()
         };
         let spec = agy("m", &opts(), &turn)?;
         assert!(
@@ -815,6 +873,7 @@ mod tests {
         // A short limit keeps a tenth back, in milliseconds when it is not whole seconds.
         let short = Turn {
             timeout: Some(Duration::from_millis(1500)),
+            ..Turn::default()
         };
         let spec = agy("m", &opts(), &short)?;
         assert!(
@@ -834,6 +893,7 @@ mod tests {
         // Nor for a limit too small to say.
         let tiny = Turn {
             timeout: Some(Duration::from_micros(500)),
+            ..Turn::default()
         };
         let spec = agy("m", &opts(), &tiny)?;
         assert!(!spec.args.iter().any(|a| a == "--print-timeout"));
@@ -852,10 +912,102 @@ mod tests {
     }
 
     #[test]
+    fn a_claude_verifier_does_not_persist_its_session() -> Result<(), SpecError> {
+        // `docs/04-workers.md` §5: a verifier's session must not pollute the coding
+        // session, and nothing may resume it.
+        let verifier = Turn {
+            verifier: true,
+            ..Turn::default()
+        };
+        let spec = claude("verify", &opts(), &verifier)?;
+        assert!(spec.args.iter().any(|a| a == "--no-session-persistence"));
+        // Only valid with `-p`, and before the separator, so it is a flag, not mission.
+        assert!(spec.args.iter().any(|a| a == "-p"));
+        let flag = spec
+            .args
+            .iter()
+            .position(|a| a == "--no-session-persistence");
+        let separator = spec.args.iter().position(|a| a == "--");
+        assert!(flag < separator, "{:?}", spec.args);
+
+        // A coding worker's session persists: it is what a retry may resume.
+        let coding = claude("code", &opts(), &Turn::default())?;
+        assert!(!coding.args.iter().any(|a| a == "--no-session-persistence"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_turn_is_read_from_the_workers_context() {
+        use aftman_core::job::TaskKind;
+        use std::sync::{Arc, Mutex};
+        let mut ctx = aftman_core::worker::WorkerCtx {
+            id: aftman_core::ids::WorkerId::new(),
+            kind: WorkerKind::Claude,
+            task: TaskKind::Code,
+            repo: std::path::PathBuf::from("/repo"),
+            mission: "m".to_owned(),
+            model: None,
+            timeout: Duration::from_secs(90),
+            env: Vec::new(),
+            output: Arc::new(Mutex::new(aftman_core::log::BoundedLog::new(64, 64))),
+            activity: Arc::new(Mutex::new(None)),
+            ledger: None,
+        };
+        let coding = Turn::of(&ctx);
+        assert_eq!(coding.timeout, Some(Duration::from_secs(90)));
+        assert!(!coding.verifier);
+        ctx.task = TaskKind::Verify;
+        assert!(Turn::of(&ctx).verifier);
+    }
+
+    #[test]
+    fn agy_has_no_session_persistence_flag_to_pass() -> Result<(), SpecError> {
+        // agy 1.5.25 has no equivalent (doc 04 §5), so a verifier's argv is a coding
+        // worker's.
+        let verifier = Turn {
+            verifier: true,
+            ..Turn::default()
+        };
+        assert_eq!(
+            agy("m", &opts(), &verifier)?.args,
+            agy("m", &opts(), &Turn::default())?.args
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_preflight_flags_cover_every_kind_of_turn() {
+        let claude = preflight_flags(WorkerKind::Claude, "preflight")
+            .expect("claude has a one-shot spec")
+            .expect("it builds");
+        for expected in [
+            "-p",
+            "--permission-mode",
+            "--model",
+            "--no-session-persistence",
+        ] {
+            assert!(
+                claude.contains(&expected.to_owned()),
+                "{expected} missing: {claude:?}"
+            );
+        }
+        let agy = preflight_flags(WorkerKind::Agy, "preflight")
+            .expect("agy has a one-shot spec")
+            .expect("it builds");
+        assert!(agy.contains(&"--print-timeout".to_owned()), "{agy:?}");
+        let pi = preflight_flags(WorkerKind::Pi, "preflight")
+            .expect("pi has a one-shot spec")
+            .expect("it builds");
+        assert!(pi.contains(&"--no-session".to_owned()), "{pi:?}");
+        assert!(preflight_flags(WorkerKind::Generic, "preflight").is_none());
+    }
+
+    #[test]
     fn claude_is_given_no_print_timeout() -> Result<(), SpecError> {
         // claude has no such flag; the supervisor's limit is its only one.
         let turn = Turn {
             timeout: Some(Duration::from_secs(60)),
+            ..Turn::default()
         };
         let spec = claude("m", &opts(), &turn)?;
         assert!(!spec.args.iter().any(|a| a.contains("timeout")));

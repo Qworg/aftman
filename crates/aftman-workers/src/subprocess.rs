@@ -220,9 +220,7 @@ impl SubprocessWorker {
             } => {
                 let mission_file = mission_dir.join(format!("mission-{}.md", ctx.id));
                 let guard = MissionFile(mission_file.clone());
-                let turn = crate::backends::Turn {
-                    timeout: Some(ctx.timeout),
-                };
+                let turn = crate::backends::Turn::of(ctx);
                 let spec = build(
                     self.kind,
                     &ctx.mission,

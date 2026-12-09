@@ -39,7 +39,9 @@ on 2026-12-08 (`crates/aftman-workers/tests/fixtures/README.md`): a failed run p
 resumed session for `agy` and `claude`, and a `pi --mode rpc` session with a steer. `pi --mode rpc`
 is still verified per machine by the probe before `--steer` may use it (§12).
 `aftman doctor` re-checks every flag these backends pass against the installed CLI's `--help`,
-deriving the list from the argv the backend builds, so drift shows up before a run does.
+deriving the list from the argv the backend builds — for a coding worker and for a verifier, so
+a flag only one of them passes is checked too (`backends::preflight_flags`) — so drift shows up
+before a run does.
 
 **`pi`'s model matters as much as its version.** One model answered with `content: []` and
 `"totalTokens": 0`: a well-formed stream containing no prose and no tool calls, so the worker "ran"
@@ -281,8 +283,14 @@ rather than blocking. See §8.1 for the full posture mapping.
   later. Recorded on claude 2.1.340 (`claude/session-first.jsonl`, `session-resumed.jsonl`): the
   id is `session_id` on `system/init` and on `result`, and `--resume` with it continued the
   session under the same id. The decoder keeps it as `StreamActivity::backend_session_id`.
-- `--no-session-persistence` is used for verifier missions, which must not pollute the coding
-  session.
+- `--no-session-persistence` is passed to every **verifier** worker (`backends::Turn::verifier`,
+  set from `WorkerCtx::task`), so a verifier's session is never written to disk: it is not the
+  coding session, nothing may resume it, and it must not pollute the operator's session list. The
+  flag is valid only with `-p`, which every `claude` worker runs. A coding worker's session
+  persists, because a retry may resume it (§2.1). `agy` has no equivalent: no session-persistence
+  switch appears among the flags of the agy 1.5.25 binary (read from the binary, not run), so an
+  `agy` verifier's conversation is kept by agy like any other. Aftman never resumes it (§2.1),
+  which is the part that matters to supervision; the conversation itself stays in agy's history.
 - No mid-turn input channel: `supports_steering = false`. A `Steer` degrades to
   stop-then-resume-with-guidance only if `--resume-on-retry` is enabled; otherwise stop/retry.
 

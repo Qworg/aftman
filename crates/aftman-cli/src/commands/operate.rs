@@ -443,6 +443,10 @@ fn unmatched_lines(
 enum ProbeVerdict {
     /// The stream parsed and carried something.
     Working,
+    /// The stream parsed and the backend said, in it, that the turn failed
+    /// (`StreamActivity::terminal_error`). Installed, and not working, with the backend's own
+    /// reason — which an `Empty` verdict used to hide.
+    Failed,
     /// The stream parsed but carried no prose, no tool calls and no tokens. Installed, and not
     /// working — the case that let a broken `pi` model read as "stream parsed".
     Empty,
@@ -463,6 +467,12 @@ fn probe_verdict(activity: &aftman_core::activity::StreamActivity) -> ProbeVerdi
     }
     if !activity.looks_structured() {
         return ProbeVerdict::Drift;
+    }
+    // Before `Empty`: a failed turn usually also said nothing, and the reason is the useful
+    // part. And before `Working`: a turn that spoke and then failed (agy's print timeout
+    // returns a partial response) did not work.
+    if activity.terminal_error.is_some() {
+        return ProbeVerdict::Failed;
     }
     if activity.produced_nothing() {
         return ProbeVerdict::Empty;
@@ -665,6 +675,20 @@ async fn probe_workers_live(problems: &mut bool) -> Result<(), CliError> {
                              format aftman decodes",
                             activity.lines,
                             activity.unparsed_lines
+                        )?;
+                        let why = stderr_excerpt(&String::from_utf8_lossy(&output.stderr));
+                        if !why.is_empty() {
+                            outln!("             stderr: {why}")?;
+                        }
+                        *problems = true;
+                    }
+                    ProbeVerdict::Failed => {
+                        outln!("             {}", activity.summary())?;
+                        outln!(
+                            "             FAILED: the stream parsed, and the CLI reported that the \
+                             turn failed: {}. The CLI is installed and not working — check its \
+                             model, login and quota.",
+                            activity.terminal_error.as_deref().unwrap_or_default()
                         )?;
                         let why = stderr_excerpt(&String::from_utf8_lossy(&output.stderr));
                         if !why.is_empty() {
@@ -948,6 +972,7 @@ async fn probe_pi_rpc(data_dir: &Path, problems: &mut bool) -> Result<(), CliErr
                 match verdict {
                     ProbeVerdict::Silent => "no stream on stdout",
                     ProbeVerdict::Drift => "DRIFT",
+                    ProbeVerdict::Failed => "FAILED",
                     ProbeVerdict::Empty => "EMPTY",
                     ProbeVerdict::Working => "working",
                 },
@@ -955,6 +980,9 @@ async fn probe_pi_rpc(data_dir: &Path, problems: &mut bool) -> Result<(), CliErr
                 turn.activity.unparsed_lines,
                 turn.activity.summary()
             )?;
+            if let Some(reason) = &turn.activity.terminal_error {
+                outln!("             pi's own reason: {reason}")?;
+            }
         }
         RpcConclusion::NeverSettled => {
             outln!(
@@ -1162,6 +1190,7 @@ mod tests {
         ProbeVerdict, RpcConclusion, help_mentions, probe_verdict, rpc_conclusion, rpc_turn,
         stderr_excerpt,
     };
+    use aftman_core::job::WorkerKind;
     use std::time::Duration;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1308,6 +1337,70 @@ mod tests {
             ..StreamActivity::default()
         };
         assert_eq!(probe_verdict(&drift), ProbeVerdict::Drift);
+    }
+
+    /// Recorded failures (`crates/aftman-workers/tests/fixtures/README.md`).
+    const CLAUDE_FAILED: &str =
+        include_str!("../../../aftman-workers/tests/fixtures/claude/failed-bad-model.jsonl");
+    const AGY_FAILED: &str =
+        include_str!("../../../aftman-workers/tests/fixtures/agy/failed-bad-model.jsonl");
+    const AGY_TIMEOUT: &str =
+        include_str!("../../../aftman-workers/tests/fixtures/agy/failed-print-timeout.jsonl");
+    const PI_NO_KEY: &str =
+        include_str!("../../../aftman-workers/tests/fixtures/pi/failed-no-api-key.jsonl");
+    const PI_NO_KEY_STDERR: &str =
+        include_str!("../../../aftman-workers/tests/fixtures/pi/failed-no-api-key.stderr");
+    const PI_BAD_MODEL_STDERR: &str =
+        include_str!("../../../aftman-workers/tests/fixtures/pi/failed-bad-model.stderr");
+
+    #[test]
+    fn a_probe_whose_backend_reported_a_failure_says_failed_with_its_reason() {
+        // The t016 finding: the EMPTY verdict hid the backend's own reason. A recorded failed
+        // run is now FAILED, and the reason is on the activity the verdict prints.
+        for (kind, text, reason) in [
+            (
+                WorkerKind::Claude,
+                CLAUDE_FAILED,
+                "There's an issue with the selected model (no-such-model).",
+            ),
+            (WorkerKind::Agy, AGY_FAILED, "invalid model selection"),
+            (WorkerKind::Agy, AGY_TIMEOUT, "print_timeout: print timeout"),
+        ] {
+            let (_, activity) = aftman_workers::decode_all(kind, text);
+            assert_eq!(probe_verdict(&activity), ProbeVerdict::Failed, "{kind:?}");
+            assert!(
+                activity
+                    .terminal_error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with(reason)),
+                "{kind:?}: {activity:?}"
+            );
+        }
+        // A turn that spoke and then failed did not work either.
+        let spoke_then_failed = aftman_core::activity::StreamActivity {
+            assistant_text: "partial".into(),
+            terminal_error: Some("print_timeout: partial".into()),
+            lines: 3,
+            ..Default::default()
+        };
+        assert_eq!(probe_verdict(&spoke_then_failed), ProbeVerdict::Failed);
+    }
+
+    #[test]
+    fn pi_s_recorded_failures_put_the_reason_on_stderr() {
+        // pi 1.8.0 fails before its stream starts: no key leaves a lone session header (EMPTY),
+        // a bad model leaves stdout empty (no stream). Either way the reason is on stderr,
+        // after a warning line, so the excerpt must reach past the first line.
+        let (_, activity) = aftman_workers::decode_all(WorkerKind::Pi, PI_NO_KEY);
+        assert_eq!(probe_verdict(&activity), ProbeVerdict::Empty);
+        assert!(stderr_excerpt(PI_NO_KEY_STDERR).contains("No API key found for openai."));
+
+        let (_, activity) = aftman_workers::decode_all(WorkerKind::Pi, "");
+        assert_eq!(probe_verdict(&activity), ProbeVerdict::Silent);
+        assert!(
+            stderr_excerpt(PI_BAD_MODEL_STDERR)
+                .contains("Error: Model \"nonexistent/nomodel\" not found.")
+        );
     }
 
     #[test]

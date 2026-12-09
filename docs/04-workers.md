@@ -108,7 +108,8 @@ pi --print --mode json --no-session -- <mission>
   prose); `agy`'s `result.error` when `result.status` is `ERROR`, behind its `finished_reason`
   (`print_timeout: …`) unless that says only `error`; and `pi`'s `errorMessage` on an assistant
   message that stopped with `stopReason: "error"` (seen live as a provider's 429; no recording, so
-  its test derives the line from a recorded `message_end`). A later `pi` assistant message that
+  its test derives the line from a recorded `message_end`), or its reason for refusing the
+  mission's `prompt` in RPC mode (§3.2). A later `pi` assistant message that
   stopped otherwise clears it: pi retried, and the error was not the last word. It is the
   backend's claim, bounded like any model-reachable text — control sequences removed, flattened to
   one line, at most 500 characters (`activity::TERMINAL_ERROR_CHARS`), and bounded again where
@@ -167,7 +168,10 @@ reaped like a one-shot one. `agent_end` is deliberately not the signal: pi docum
 compaction, a steer or follow-up work can follow it. The session also ends when pi's `response`
 to the mission's `prompt` is `success: false` or `disposition: "handled"`: pi documents that no
 run follows either, so no `agent_settled` will come. That worker ends as a `StreamError` carrying
-pi's reason (a bad `--model` is enough to cause it), never as `Completed`. A steer sent after the
+pi's reason (a bad `--model` is enough to cause it), never as `Completed`. The reason is flattened
+to one line with no control characters and held to 200 characters before it is logged or kept —
+it is written as a log line of its own, and a newline in it would forge the next one — and it is
+the activity's `terminal_error` (§3.1) too. A steer sent after the
 session settled is `Rejected` ("the agent has settled"), not `Unsupported` — the backend is still
 steerable. Before
 this, nothing closed stdin and an RPC run could end only at `worker_timeout` or by a policy stop.

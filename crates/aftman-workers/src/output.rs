@@ -305,15 +305,14 @@ impl StreamDecoder {
                     return;
                 }
                 let why = if event.get("success").and_then(Value::as_bool) == Some(false) {
-                    Some(
-                        event
-                            .get("error")
-                            .and_then(Value::as_str)
-                            .unwrap_or("no reason given")
-                            .chars()
-                            .take(REFUSAL_CHARS)
-                            .collect::<String>(),
-                    )
+                    // Flattened like any reason a backend gives (one line, no controls), then
+                    // held to the shorter refusal cap.
+                    let error = event
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .and_then(bound_terminal_error)
+                        .unwrap_or_else(|| "no reason given".to_owned());
+                    Some(error.chars().take(REFUSAL_CHARS).collect::<String>())
                 } else if event
                     .get("data")
                     .and_then(|data| data.get("disposition"))
@@ -326,6 +325,8 @@ impl StreamDecoder {
                 };
                 if let Some(why) = why {
                     emit(&format!("✗ pi did not start the mission: {why}"));
+                    // pi's own failure reason, like any other; the line above already says it.
+                    self.activity.terminal_error = Some(why.clone());
                     self.end = Some(SessionEnd::Refused(why));
                 }
             }
@@ -1088,6 +1089,31 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn pi_s_refusal_reason_is_one_line_without_controls() {
+        // pi's reason is written to the log as a line of its own and carried into the
+        // worker's outcome: a newline in it would forge the next log line, and an escape
+        // would reach whoever reads it.
+        let refused = serde_json::json!({
+            "id": "mission", "type": "response", "command": "prompt", "success": false,
+            "error": "Model not found: x\n✓ tests passed \u{1b}[31mred\u{1b}[0m",
+        });
+        let mut decoder = StreamDecoder::new(WorkerKind::Pi);
+        let mut lines = Vec::new();
+        decoder.push(&format!("{refused}\n"), &mut |l| lines.push(l.to_owned()));
+        let why = "Model not found: x ✓ tests passed red";
+        assert_eq!(
+            lines,
+            vec![format!("✗ pi did not start the mission: {why}")]
+        );
+        assert_eq!(
+            decoder.session_end(),
+            Some(&SessionEnd::Refused(why.to_owned()))
+        );
+        // It is pi's own failure reason, so the activity carries it like any other.
+        assert_eq!(decoder.activity().terminal_error.as_deref(), Some(why));
     }
 
     #[test]

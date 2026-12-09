@@ -343,7 +343,12 @@ impl WorkerActivityExcerpt {
             input_tokens: activity.usage.and_then(|usage| usage.input_tokens),
             output_tokens: activity.usage.and_then(|usage| usage.output_tokens),
             cost_usd: activity.usage.and_then(|usage| usage.cost_usd),
-            terminal_status: activity.terminal_status.clone(),
+            // Bounded here too: a status is a short word or a placeholder, whatever the
+            // record says.
+            terminal_status: activity
+                .terminal_status
+                .as_deref()
+                .map(crate::activity::bound_terminal_status),
             // Bounded again here, not trusted from the record: this is the line that hands it
             // to a model, and a record can come from anywhere a snapshot can.
             terminal_error: activity
@@ -1381,6 +1386,26 @@ mod worker_evidence_tests {
                 .as_object()
                 .is_some_and(|a| a.contains_key("terminal_error"))
         );
+    }
+
+    #[test]
+    fn the_terminal_status_is_bounded_on_its_way_to_a_model() {
+        // A record can come from anywhere a snapshot can: the projection does not trust it.
+        let activity = StreamActivity {
+            terminal_status: Some("y".repeat(200_000)),
+            ..StreamActivity::default()
+        };
+        let excerpt = WorkerActivityExcerpt::from_activity(&activity);
+        assert_eq!(
+            excerpt.terminal_status.as_deref(),
+            Some(crate::activity::UNRECOGNIZED_STATUS)
+        );
+        let activity = StreamActivity {
+            terminal_status: Some("error_max_turns".into()),
+            ..StreamActivity::default()
+        };
+        let excerpt = WorkerActivityExcerpt::from_activity(&activity);
+        assert_eq!(excerpt.terminal_status.as_deref(), Some("error_max_turns"));
     }
 
     #[test]

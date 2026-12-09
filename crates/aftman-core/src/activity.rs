@@ -75,6 +75,34 @@ pub fn is_valid_session_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// The longest terminal status kept in [`StreamActivity::terminal_status`].
+pub const TERMINAL_STATUS_CHARS: usize = 64;
+
+/// What [`StreamActivity::terminal_status`] holds when the backend's status was not a short,
+/// plain word.
+pub const UNRECOGNIZED_STATUS: &str = "unrecognized";
+
+/// Bound a backend's terminal status: kept as it is when it is 1 to [`TERMINAL_STATUS_CHARS`]
+/// characters of ASCII letters, digits and `_` (every status recorded is: `success`,
+/// `error_max_turns`, `SUCCESS`, `ERROR`), and [`UNRECOGNIZED_STATUS`] otherwise.
+///
+/// A status is a word, and it reaches a model. Replacing anything else, rather than cutting
+/// it, keeps a sentence — or 200 000 characters — out of a field a model reads as the
+/// backend's verdict.
+#[must_use]
+pub fn bound_terminal_status(status: &str) -> String {
+    let plain = !status.is_empty()
+        && status.len() <= TERMINAL_STATUS_CHARS
+        && status
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if plain {
+        status.to_owned()
+    } else {
+        UNRECOGNIZED_STATUS.to_owned()
+    }
+}
+
 /// Bound a backend's own failure reason for [`StreamActivity::terminal_error`]: [`bound_line`]
 /// at [`TERMINAL_ERROR_CHARS`].
 #[must_use]
@@ -123,7 +151,8 @@ pub struct StreamActivity {
     pub usage: Option<StreamUsage>,
     /// `pi` reports whether the run was aborted rather than completing.
     pub aborted: Option<bool>,
-    /// The backend's own terminal status, where it reports one.
+    /// The backend's own terminal status, where it reports one: a short plain word, or
+    /// [`UNRECOGNIZED_STATUS`] (see [`bound_terminal_status`]).
     pub terminal_status: Option<String>,
     /// The backend's own reason for failing, where it gave one: `claude`'s `result.result`
     /// when `is_error`, `agy`'s `result.error` (behind its `finished_reason`) when the status

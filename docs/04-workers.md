@@ -106,6 +106,9 @@ pi --print --mode json --no-session -- <mission>
 - The decoded summary is recorded on the worker (`WorkerRecord::activity`) and reaches the model as
   `worker_activity`: tool-call and failure counts, the distinct tool names, tokens, cost, the
   backend's own terminal status, and its own reason for failing (`terminal_error`, below). The
+  status is a word, and is kept only as one: 1–64 characters of `[A-Za-z0-9_]` (every recorded
+  status is), otherwise `unrecognized` (`activity::bound_terminal_status`, applied by the decoder
+  and again by the projection). The
   **counts** are what make a loop visible — a worker repeating one tool with identical results
   changes the count and nothing else — and they keep counting past the retention cap, because a
   long failing run is exactly the one whose count matters. The summary is published while the

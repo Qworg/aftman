@@ -342,7 +342,7 @@ what its selection describes ([03-jev.md §5](03-jev.md)).
 | `factory_status` | Status, counters, elapsed, attempts | always included |
 | `active_worker` | Kind, mission, model, elapsed, status, exit | included |
 | `worker_output` | Head and tail of the bounded log, per stream | included |
-| `worker_activity` | Decoded stream: tool-call and failure counts, distinct tool names (capped at 32), tokens, cost, the backend's own terminal status, and its own reason for failing (`terminal_error`: the backend's claim, one line, capped at 500 chars, `null` when it gave none) | included |
+| `worker_activity` | Decoded stream: tool-call and failure counts, distinct tool names (capped at 32), tokens, cost, the backend's own terminal status (a plain word of at most 64 chars, else `unrecognized`), and its own reason for failing (`terminal_error`: the backend's claim, one line, capped at 500 chars, `null` when it gave none) | included |
 | `observation_note` | Why the repository could not be read this cycle, when it could not | included |
 | `worker_history` | Summaries of ended workers | included |
 | `steering_history` | Steers sent, outcomes, queue depth | included |

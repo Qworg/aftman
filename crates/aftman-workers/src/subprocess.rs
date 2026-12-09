@@ -220,11 +220,21 @@ impl SubprocessWorker {
             } => {
                 let mission_file = mission_dir.join(format!("mission-{}.md", ctx.id));
                 let guard = MissionFile(mission_file.clone());
-                let spec = build(self.kind, &ctx.mission, options, &mission_file, &ctx.repo)
-                    .map_err(|error| WorkerError::Launch {
-                        kind: self.kind.as_str().to_owned(),
-                        message: error.to_string(),
-                    })?;
+                let turn = crate::backends::Turn {
+                    timeout: Some(ctx.timeout),
+                };
+                let spec = build(
+                    self.kind,
+                    &ctx.mission,
+                    options,
+                    &turn,
+                    &mission_file,
+                    &ctx.repo,
+                )
+                .map_err(|error| WorkerError::Launch {
+                    kind: self.kind.as_str().to_owned(),
+                    message: error.to_string(),
+                })?;
                 Ok((spec, Some(guard)))
             }
         }

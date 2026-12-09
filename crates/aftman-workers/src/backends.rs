@@ -16,7 +16,12 @@
 //!   `--permission-mode` and `--permission-prompts`, which is what keeps a headless
 //!   run from blocking on a prompt nobody can answer.
 //!
+//! What stays the same for every worker of a run is [`BackendOptions`]; what changes from
+//! one worker to the next is a [`Turn`].
+//!
 //! See `docs/04-workers.md` §4, §5, and §8.1.
+
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -128,6 +133,51 @@ impl BackendOptions {
         self.executable
             .clone()
             .unwrap_or_else(|| default.to_owned())
+    }
+}
+
+/// What changes from one worker to the next on the same backend.
+///
+/// [`BackendOptions`] is the run's; a `Turn` is the worker's, built from its
+/// `WorkerCtx`. Kept apart so a per-worker value can never leak into the next worker
+/// through options that outlive it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Turn {
+    /// The supervisor's own limit for this worker (`WorkerCtx::timeout`). `agy` is given
+    /// a little less of it as `--print-timeout` ([`print_timeout`]); `None` passes no
+    /// limit to the CLI.
+    pub timeout: Option<Duration>,
+}
+
+/// The most headroom [`print_timeout`] keeps between the CLI's limit and the supervisor's.
+pub const PRINT_TIMEOUT_HEADROOM: Duration = Duration::from_secs(30);
+
+/// The `--print-timeout` given to `agy` for a worker the supervisor will stop at
+/// `worker_timeout`: that, less a tenth of it, at most [`PRINT_TIMEOUT_HEADROOM`].
+///
+/// The CLI's clock must run out first. When it does, `agy` ends the turn itself, says so
+/// (`result.status: ERROR`, `finished_reason: print_timeout`, exit 3; recorded in
+/// `agy/failed-print-timeout.jsonl`) and returns its partial result, all of which is
+/// decoded and kept. When the supervisor's runs out first, the process group is killed
+/// and nothing of the sort is said. The supervisor's limit is never extended to make
+/// room: it stays the backstop for a CLI that does not stop on its own.
+#[must_use]
+pub fn print_timeout(worker_timeout: Duration) -> Duration {
+    let headroom = (worker_timeout / 10).min(PRINT_TIMEOUT_HEADROOM);
+    worker_timeout.saturating_sub(headroom)
+}
+
+/// A duration as Go's `time.ParseDuration` reads it (`agy` is a Go program): whole
+/// seconds as `<n>s`, anything finer as `<n>ms`. `None` below a millisecond, which no CLI
+/// limit can mean.
+fn go_duration(duration: Duration) -> Option<String> {
+    let millis = duration.as_millis();
+    if millis == 0 {
+        None
+    } else if millis.is_multiple_of(1000) {
+        Some(format!("{}s", millis / 1000))
+    } else {
+        Some(format!("{millis}ms"))
     }
 }
 
@@ -246,13 +296,18 @@ pub fn pi_rpc(options: &BackendOptions) -> CommandSpec {
 ///
 /// The mission is attached to `--print=`, which is not cosmetic: a bare `--print`
 /// consumes the following token as its prompt.
-pub fn agy(mission: &str, options: &BackendOptions) -> Result<CommandSpec, SpecError> {
+pub fn agy(mission: &str, options: &BackendOptions, turn: &Turn) -> Result<CommandSpec, SpecError> {
     check_mission_len(mission)?;
     let mut args = vec![
         format!("--print={mission}"),
         "--output-format".to_owned(),
         "stream-json".to_owned(),
     ];
+    // The CLI's limit inside the supervisor's, so the CLI ends the turn and says why.
+    if let Some(limit) = turn.timeout.map(print_timeout).and_then(go_duration) {
+        args.push("--print-timeout".to_owned());
+        args.push(limit);
+    }
     if let Some(model) = &options.model {
         args.push("--model".to_owned());
         args.push(model.clone());
@@ -278,7 +333,12 @@ pub fn agy(mission: &str, options: &BackendOptions) -> Result<CommandSpec, SpecE
 }
 
 /// `claude` in print mode with real permission control.
-pub fn claude(mission: &str, options: &BackendOptions) -> Result<CommandSpec, SpecError> {
+pub fn claude(
+    mission: &str,
+    options: &BackendOptions,
+    turn: &Turn,
+) -> Result<CommandSpec, SpecError> {
+    let _ = turn;
     check_mission_len(mission)?;
     let mut args = vec![
         "-p".to_owned(),
@@ -508,6 +568,7 @@ pub fn build(
     kind: WorkerKind,
     mission: &str,
     options: &BackendOptions,
+    turn: &Turn,
     mission_file: &std::path::Path,
     repo: &std::path::Path,
 ) -> Result<CommandSpec, SpecError> {
@@ -521,8 +582,8 @@ pub fn build(
                 Ok(pi_oneshot(mission, options))
             }
         }
-        WorkerKind::Agy => agy(mission, options),
-        WorkerKind::Claude => claude(mission, options),
+        WorkerKind::Agy => agy(mission, options, turn),
+        WorkerKind::Claude => claude(mission, options, turn),
         WorkerKind::Generic => {
             // `validate` has already established that a template is present.
             let template = options.command_template.as_deref().unwrap_or_default();
@@ -567,10 +628,14 @@ pub fn preflight_spec(kind: WorkerKind, mission: &str) -> Option<Result<CommandS
         prefer_steering: false,
         extra_args: Vec::new(),
     };
+    // A limit, so `agy`'s `--print-timeout` is among the flags checked.
+    let turn = Turn {
+        timeout: Some(Duration::from_secs(45 * 60)),
+    };
     match kind {
         WorkerKind::Pi => Some(Ok(pi_oneshot(mission, &options))),
-        WorkerKind::Agy => Some(agy(mission, &options)),
-        WorkerKind::Claude => Some(claude(mission, &options)),
+        WorkerKind::Agy => Some(agy(mission, &options, &turn)),
+        WorkerKind::Claude => Some(claude(mission, &options, &turn)),
         WorkerKind::Generic | WorkerKind::Simulated | WorkerKind::HerdrPane => None,
     }
 }
@@ -594,10 +659,11 @@ pub fn probe_spec(kind: WorkerKind, mission: &str) -> Option<Result<CommandSpec,
         prefer_steering: false,
         extra_args: Vec::new(),
     };
+    let turn = Turn::default();
     match kind {
         WorkerKind::Pi => Some(Ok(pi_oneshot(mission, &options))),
-        WorkerKind::Agy => Some(agy(mission, &options)),
-        WorkerKind::Claude => Some(claude(mission, &options)),
+        WorkerKind::Agy => Some(agy(mission, &options, &turn)),
+        WorkerKind::Claude => Some(claude(mission, &options, &turn)),
         WorkerKind::Generic | WorkerKind::Simulated | WorkerKind::HerdrPane => None,
     }
 }
@@ -644,10 +710,12 @@ pub fn spec_flags(args: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BackendOptions, MAX_ARG_BYTES, PermissionMode, SpecError, SteerProtocol, agy, build,
-        claude, generic, pi_oneshot, pi_rpc, preflight_spec, probe_spec, spec_flags,
+        BackendOptions, MAX_ARG_BYTES, PRINT_TIMEOUT_HEADROOM, PermissionMode, SpecError,
+        SteerProtocol, Turn, agy, build, claude, generic, pi_oneshot, pi_rpc, preflight_spec,
+        print_timeout, probe_spec, spec_flags,
     };
     use aftman_core::job::WorkerKind;
+    use std::time::Duration;
 
     fn opts() -> BackendOptions {
         BackendOptions::default()
@@ -667,7 +735,7 @@ mod tests {
         // Verified against agy 1.3.3: a bare `--print` consumes the *next* token as its
         // prompt, so `agy --print --model m` fails with
         // "print took \"--model\" as its prompt".
-        let spec = agy("do the thing", &opts())?;
+        let spec = agy("do the thing", &opts(), &Turn::default())?;
         let first = spec.args.first().ok_or(SpecError::EmptyTemplate)?;
         assert_eq!(first, "--print=do the thing");
         assert!(
@@ -680,10 +748,10 @@ mod tests {
 
     #[test]
     fn agy_translates_the_permission_posture() -> Result<(), SpecError> {
-        let sandboxed = agy("m", &opts())?;
+        let sandboxed = agy("m", &opts(), &Turn::default())?;
         assert!(sandboxed.args.iter().any(|a| a == "--sandbox"));
 
-        let auto = agy("m", &auto())?;
+        let auto = agy("m", &auto(), &Turn::default())?;
         assert!(
             auto.args
                 .iter()
@@ -697,6 +765,7 @@ mod tests {
                 human_available: true,
                 ..BackendOptions::default()
             },
+            &Turn::default(),
         )?;
         assert!(!interactive.args.iter().any(|a| a.starts_with("--sandbox")));
         assert!(!interactive.args.iter().any(|a| a.contains("dangerously")));
@@ -712,6 +781,7 @@ mod tests {
                 effort: Some("high".to_owned()),
                 ..auto()
             },
+            &Turn::default(),
         )?;
         assert!(
             spec.args
@@ -724,9 +794,78 @@ mod tests {
     }
 
     #[test]
+    fn agy_is_given_a_print_timeout_inside_the_worker_timeout() -> Result<(), SpecError> {
+        // `docs/04-workers.md` §4: the CLI's clock runs out first, so agy ends the turn
+        // itself and says `print_timeout` with its partial result, rather than being killed
+        // by the supervisor with nothing said.
+        let turn = Turn {
+            timeout: Some(Duration::from_secs(45 * 60)),
+        };
+        let spec = agy("m", &opts(), &turn)?;
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|w| w == ["--print-timeout", "2670s"]),
+            "{:?}",
+            spec.args
+        );
+        // The mission stays attached to `--print`, wherever the limit goes.
+        assert_eq!(spec.args.first().map(String::as_str), Some("--print=m"));
+
+        // A short limit keeps a tenth back, in milliseconds when it is not whole seconds.
+        let short = Turn {
+            timeout: Some(Duration::from_millis(1500)),
+        };
+        let spec = agy("m", &opts(), &short)?;
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|w| w == ["--print-timeout", "1350ms"]),
+            "{:?}",
+            spec.args
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn agy_without_a_limit_passes_none() -> Result<(), SpecError> {
+        let spec = agy("m", &opts(), &Turn::default())?;
+        assert!(!spec.args.iter().any(|a| a == "--print-timeout"));
+        // Nor for a limit too small to say.
+        let tiny = Turn {
+            timeout: Some(Duration::from_micros(500)),
+        };
+        let spec = agy("m", &opts(), &tiny)?;
+        assert!(!spec.args.iter().any(|a| a == "--print-timeout"));
+        Ok(())
+    }
+
+    #[test]
+    fn the_print_timeout_always_runs_out_before_the_supervisors() {
+        for secs in [1, 10, 60, 300, 2700, 86_400] {
+            let worker = Duration::from_secs(secs);
+            let cli = print_timeout(worker);
+            assert!(cli < worker, "{secs}s: {cli:?}");
+            assert!(worker - cli <= PRINT_TIMEOUT_HEADROOM, "{secs}s: {cli:?}");
+        }
+        assert_eq!(print_timeout(Duration::ZERO), Duration::ZERO);
+    }
+
+    #[test]
+    fn claude_is_given_no_print_timeout() -> Result<(), SpecError> {
+        // claude has no such flag; the supervisor's limit is its only one.
+        let turn = Turn {
+            timeout: Some(Duration::from_secs(60)),
+        };
+        let spec = claude("m", &opts(), &turn)?;
+        assert!(!spec.args.iter().any(|a| a.contains("timeout")));
+        Ok(())
+    }
+
+    #[test]
     fn a_mission_over_the_argv_limit_is_refused() {
         let huge = "x".repeat(MAX_ARG_BYTES + 1);
-        let error = agy(&huge, &auto()).expect_err("must refuse");
+        let error = agy(&huge, &auto(), &Turn::default()).expect_err("must refuse");
         assert!(
             matches!(error, SpecError::MissionTooLong { .. }),
             "{error:?}"
@@ -740,7 +879,7 @@ mod tests {
     fn claude_denies_by_default_rather_than_blocking() -> Result<(), SpecError> {
         // Without these, `-p` still routes approvals to a prompt nobody can answer and
         // the worker hangs in a state indistinguishable from being stuck.
-        let spec = claude("do it", &opts())?;
+        let spec = claude("do it", &opts(), &Turn::default())?;
         assert!(
             spec.args
                 .windows(2)
@@ -756,7 +895,7 @@ mod tests {
 
     #[test]
     fn claude_auto_approve_uses_the_bypass_mode() -> Result<(), SpecError> {
-        let spec = claude("do it", &auto())?;
+        let spec = claude("do it", &auto(), &Turn::default())?;
         assert!(
             spec.args
                 .windows(2)
@@ -768,7 +907,7 @@ mod tests {
 
     #[test]
     fn claude_passes_the_mission_after_a_separator() -> Result<(), SpecError> {
-        let spec = claude("--not-a-flag", &opts())?;
+        let spec = claude("--not-a-flag", &opts(), &Turn::default())?;
         let separator = spec.args.iter().position(|a| a == "--");
         assert_eq!(separator, Some(spec.args.len() - 2));
         assert_eq!(spec.args.last().map(String::as_str), Some("--not-a-flag"));
@@ -964,6 +1103,7 @@ mod tests {
             WorkerKind::Pi,
             "m",
             &opts(),
+            &Turn::default(),
             &dir.path().join("m.md"),
             dir.path(),
         )
@@ -991,6 +1131,7 @@ mod tests {
             WorkerKind::Pi,
             "m",
             &options,
+            &Turn::default(),
             &dir.path().join("m.md"),
             dir.path(),
         )?;
@@ -1011,6 +1152,7 @@ mod tests {
             WorkerKind::Claude,
             "m",
             &options,
+            &Turn::default(),
             &dir.path().join("m.md"),
             dir.path(),
         )
@@ -1034,6 +1176,7 @@ mod tests {
             WorkerKind::Claude,
             "m",
             &options,
+            &Turn::default(),
             &dir.path().join("m.md"),
             dir.path(),
         )?;
@@ -1049,6 +1192,7 @@ mod tests {
                 executable: Some("/opt/agy".to_owned()),
                 ..auto()
             },
+            &Turn::default(),
         )?;
         assert_eq!(spec.program, "/opt/agy");
         Ok(())
@@ -1089,6 +1233,8 @@ mod tests {
         let flags = spec_flags(&agy.args);
         assert!(flags.contains(&"--print".to_owned()), "{flags:?}");
         assert!(flags.contains(&"--output-format".to_owned()), "{flags:?}");
+        // So `doctor`'s `--help` check covers the limit a run passes.
+        assert!(flags.contains(&"--print-timeout".to_owned()), "{flags:?}");
         assert!(
             !flags.iter().any(|flag| flag.starts_with("--print=")),
             "an attached value must be split off: {flags:?}"

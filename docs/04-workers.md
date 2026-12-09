@@ -204,6 +204,7 @@ explicit does not make output trustworthy (§7) but it makes an honest worker's 
 ```bash
 agy --print="<mission>" \
     --output-format stream-json \
+    --print-timeout <worker_timeout less headroom> \
     --model <model> \
     --effort <low|medium|high|xhigh|max> \
     [--sandbox] [--add-dir <dir>]
@@ -227,8 +228,20 @@ kernel truncate it or the launch fail opaquely.
 
 - `stream-json` emits one JSON object per event; `json` emits a single final object. Aftman uses
   `stream-json` so the output tail exists while the worker is still running.
-- `--print` runs a single non-interactive turn. `--print-timeout` bounds it; aftman sets this to
-  `worker_timeout` so the CLI and the supervisor agree on the clock rather than fighting.
+- `--print` runs a single non-interactive turn. `--print-timeout` bounds it, and aftman passes
+  it on every `agy` worker so the CLI and the supervisor agree on the clock rather than fighting.
+  **The CLI's limit runs out first:** it is the worker's `worker_timeout` (`WorkerCtx::timeout`)
+  less a tenth of it, at most 30 s (`backends::print_timeout`; 2670s for the default 45 min),
+  written as Go reads a duration (`2670s`, or `1350ms` below whole seconds). When it expires
+  `agy` ends the turn itself: it terminates the background tasks it started, returns the partial
+  result, and says why — `result.status: ERROR`, `finished_reason: print_timeout`, exit 3
+  (`agy/failed-print-timeout.jsonl`). That is decoded like any failed run: the worker ends
+  `Failed` (exit 3), its activity keeps what the turn did, and its `terminal_error` reads
+  `print_timeout: print timeout after …`. Had the supervisor's clock run out first, the process
+  group would have been killed with nothing said. The supervisor's own limit is unchanged and
+  never extended: it stays the backstop for a CLI that does not stop. Without `--print-timeout`,
+  agy 1.5.25 waits for its background tasks with no limit of its own (its changelog), so the
+  flag also bounds those. `aftman doctor` checks the flag against `--help` with the rest.
 - `--json-schema <schema|file>` constrains the **final** result only, and is used by aftman for the
   *verifier* mission (§6), not for coding missions.
 - `--conversation <id>` / `--continue` support resume, which is how a `Retry` reuses context when

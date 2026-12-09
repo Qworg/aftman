@@ -296,7 +296,11 @@ the guidance was lost. Queued still never means delivered.
 **These verdicts are advisory.** They are read from pi's stdout, which the agent's own tools can
 write to (a `bash` call can reach `/proc/$PPID/fd/1`). The steer id is a random v7 uuid, so the
 agent cannot address an answer to a steer it has not seen, and only the first answer to an id
-counts; but a worker that forges `agent_settled` or a `queue_update` can still make its steer
+counts. Answers to ids no steer is waiting on are dropped as they are read, before the cap on
+held answers (16) applies: an earlier revision capped first, so a flood of answers with junk ids
+in the same read as pi's real `success: false` pushed the real one out, and the steer waited out
+its 5 s to be reported `Queued` (or, with the session ending, `Rejected` without pi's reason)
+(`junk_steer_answers_cannot_push_out_the_real_one`). A worker that forges `agent_settled` or a `queue_update` can still make its steer
 read as `Rejected` or its queue as undelivered. A verdict therefore only does accounting — the
 steer budget, the record, a line in the log — and decides nothing on its own; like everything a
 worker emits, it is not evidence (§7).

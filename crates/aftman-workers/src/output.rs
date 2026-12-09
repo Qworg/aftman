@@ -132,6 +132,12 @@ impl StreamDecoder {
         self.rpc.take_dialogs()
     }
 
+    /// The steers now waiting for pi's answer; answers to any other id are dropped
+    /// (`crate::rpc::RpcTracker::await_steers`).
+    pub fn await_steers(&mut self, ids: std::collections::HashSet<String>) {
+        self.rpc.await_steers(ids);
+    }
+
     /// pi's answers to steers since the last call, by id (`crate::rpc`).
     pub fn take_steer_answers(&mut self) -> Vec<(String, crate::rpc::SteerVerdict)> {
         self.rpc.take_steer_answers()

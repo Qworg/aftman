@@ -37,7 +37,7 @@ use aftman_core::error::{ModelError, TransitionError};
 use aftman_core::event::{EventEnvelope, EventKind};
 use aftman_core::evidence::{CommandProvider, EvidenceOutcome, EvidencePlan, RunWhen};
 use aftman_core::ids::{AssessmentSeq, CheckKey, EscalationId, EventSeq, RunId, WorkerId};
-use aftman_core::job::{FactoryStatus, Job, RunConfig, TaskKind, WorkerStatus};
+use aftman_core::job::{FactoryStatus, Job, RunConfig, TaskKind, WorkerKind, WorkerStatus};
 use aftman_core::log::BoundedLog;
 use aftman_core::model::{DecisionModel, Purpose, Question};
 use aftman_core::observation::{AssessedStates, EventSummary, Observation};
@@ -45,8 +45,8 @@ use aftman_core::responsibility::ResponsibilityRegistry;
 use aftman_core::routing;
 use aftman_core::run::{AnsweredEscalation, Escalation, EscalationKind, RunHeader, RunState};
 use aftman_core::worker::{
-    SteerOutcome, SteerRecord, SteerSource, TerminateReason, Worker, WorkerCtx, WorkerError,
-    WorkerEventSink, WorkerOutcome, WorkerRecord, WorkerSignal,
+    FreshStart, RetryContinuity, SteerOutcome, SteerRecord, SteerSource, TerminateReason, Worker,
+    WorkerCtx, WorkerError, WorkerEventSink, WorkerOutcome, WorkerRecord, WorkerSignal,
 };
 use aftman_store::{RunClaim, RunStore, StoreError};
 
@@ -594,6 +594,19 @@ impl FactoryRuntime {
             builder,
             ensemble_tap: None,
         }
+    }
+
+    /// The configuration this runtime runs with.
+    #[must_use]
+    pub fn config(&self) -> &RunConfig {
+        &self.deps.config
+    }
+
+    /// How the worker is launched, as the composition root described it (`RUN_CREATED`'s
+    /// `launch`, before bounding).
+    #[must_use]
+    pub fn launch(&self) -> &BTreeMap<String, String> {
+        &self.deps.launch
     }
 
     /// Run one job to a terminal state, with no control channel attached.
@@ -1329,6 +1342,14 @@ impl FactoryRuntime {
             }
 
             let workers_before = state.counters.workers_run;
+            // The reason policy stopped the worker last cycle, if it did: a `Retry` that
+            // resumes that worker's session carries it as guidance, which is how a `Steer` a
+            // non-steerable backend could not take reaches the agent (`docs/04-workers.md`
+            // §2.1). Policy's text, never worker output.
+            let stopped_because = match &ls.last_directive {
+                Some(Directive::Stop { reason }) => Some(reason.clone()),
+                _ => None,
+            };
             ls.worker = self
                 .apply(
                     state,
@@ -1337,6 +1358,7 @@ impl FactoryRuntime {
                     ls.worker.take(),
                     &cycle.observation,
                     &escalated,
+                    stopped_because.as_deref(),
                 )
                 .await?;
             // A worker started: what every command provider measured was the tree before it,
@@ -2893,7 +2915,12 @@ impl FactoryRuntime {
         task: TaskKind,
         mission: String,
         parent: Option<WorkerId>,
+        retry: Option<RetryStart>,
     ) -> Result<WorkerHandle, RuntimeError> {
+        let (continuity, session) = match retry {
+            Some(start) => (Some(start.continuity), start.session),
+            None => (None, None),
+        };
         let id = WorkerId::new();
         let capacity = self.deps.config.obs_tail_chars.max(4_096);
         let output = Arc::new(Mutex::new(BoundedLog::new(capacity, capacity)));
@@ -2908,6 +2935,7 @@ impl FactoryRuntime {
             self.deps.worker.supports_steering(),
         );
         record.parent = parent;
+        record.resume = continuity;
         record.status = WorkerStatus::Running;
         record.started_at = Some(self.now());
         record.artifact_ref = self.deps.worker.artifact_ref();
@@ -2915,18 +2943,19 @@ impl FactoryRuntime {
         // What a verifier checked is no longer the tree once code work starts again.
         state.counters.record_worker_started(task);
 
-        self.emit(
-            state,
-            EventKind::WorkerStarted,
-            json!({
-                "worker_id": id.to_string(),
-                "kind": self.deps.config.worker.as_str(),
-                "task": format!("{task:?}"),
-                "mission_excerpt": mission.chars().take(200).collect::<String>(),
-                "supports_steering": self.deps.worker.supports_steering(),
-            }),
-        )
-        .await?;
+        let mut started = json!({
+            "worker_id": id.to_string(),
+            "kind": self.deps.config.worker.as_str(),
+            "task": format!("{task:?}"),
+            "mission_excerpt": mission.chars().take(200).collect::<String>(),
+            "supports_steering": self.deps.worker.supports_steering(),
+        });
+        // Whether a retry continued an earlier session, and from which worker; never the
+        // session id, which is an argv value and not evidence (`docs/04-workers.md` §2.1).
+        if let Some(continuity) = &continuity {
+            started["resume"] = serde_json::to_value(continuity).unwrap_or_default();
+        }
+        self.emit(state, EventKind::WorkerStarted, started).await?;
 
         let (signal_tx, signal_rx) = mpsc::unbounded_channel();
         let (done_tx, done_rx) = mpsc::unbounded_channel();
@@ -2940,6 +2969,7 @@ impl FactoryRuntime {
             mission,
             model: self.deps.config.worker_model.clone(),
             timeout: self.deps.config.worker_timeout,
+            resume: session,
             // The client's allowlisted environment, so the worker finds the toolchain the
             // operator is actually using. `worker_environment` scrubs it again.
             env: self
@@ -2976,6 +3006,7 @@ impl FactoryRuntime {
     }
 
     /// Apply one directive, returning the (possibly new) worker handle.
+    #[allow(clippy::too_many_arguments)]
     async fn apply(
         &self,
         state: &mut RunState,
@@ -2984,6 +3015,7 @@ impl FactoryRuntime {
         worker: Option<WorkerHandle>,
         observation: &Observation,
         escalated: &EscalatedChecks,
+        stopped_because: Option<&str>,
     ) -> Result<Option<WorkerHandle>, RuntimeError> {
         match directive {
             Directive::Continue => Ok(worker),
@@ -2994,12 +3026,12 @@ impl FactoryRuntime {
                 }
                 let mission = code_mission(job, observation);
                 Ok(Some(
-                    self.start_worker(state, job, TaskKind::Code, mission, None)
+                    self.start_worker(state, job, TaskKind::Code, mission, None, None)
                         .await?,
                 ))
             }
 
-            Directive::Retry { .. } => {
+            Directive::Retry { reason } => {
                 // A retry supersedes whatever was running.
                 if let Some(old) = worker {
                     self.stop_worker(state, old, StopWhy::Superseded).await?;
@@ -3009,9 +3041,32 @@ impl FactoryRuntime {
                 if state.counters.verifier_modified_repo {
                     return Ok(None);
                 }
-                let mission = code_mission(job, observation);
+                // Policy chose `Retry`; how it is carried out is the runtime's. With
+                // `--resume-on-retry`, the new worker continues the session of the one it
+                // replaces, when that is possible, and is told why it is being resumed rather
+                // than sent the whole mission again (`docs/04-workers.md` §2.1).
+                let start = match retry_session(
+                    self.deps.config.resume_on_retry,
+                    self.deps.worker.can_resume(),
+                    self.deps.config.worker,
+                    &state.workers,
+                ) {
+                    Ok((from, session)) => RetryStart {
+                        continuity: RetryContinuity::Resumed { from },
+                        session: Some(session),
+                    },
+                    Err(reason) => RetryStart {
+                        continuity: RetryContinuity::Fresh { reason },
+                        session: None,
+                    },
+                };
+                let mission = if start.session.is_some() {
+                    resume_mission(job, &reason, stopped_because)
+                } else {
+                    code_mission(job, observation)
+                };
                 Ok(Some(
-                    self.start_worker(state, job, TaskKind::Code, mission, None)
+                    self.start_worker(state, job, TaskKind::Code, mission, None, Some(start))
                         .await?,
                 ))
             }
@@ -3036,7 +3091,7 @@ impl FactoryRuntime {
                 // exists, so a difference afterwards is something written while it ran.
                 let before = self.builder.tree_fingerprint(&job.repo).await;
                 let mut handle = self
-                    .start_worker(state, job, TaskKind::Verify, mission, None)
+                    .start_worker(state, job, TaskKind::Verify, mission, None, None)
                     .await?;
                 handle.tree_before = before.map(|before| TreeWatch {
                     repo: job.repo.clone(),
@@ -3889,6 +3944,108 @@ pub fn code_mission(job: &Job, observation: &Observation) -> String {
     )
 }
 
+/// How a retry's coding worker starts: what is recorded, and the session it continues.
+struct RetryStart {
+    continuity: RetryContinuity,
+    /// The backend session id, for argv only. `Some` exactly when `continuity` is
+    /// `Resumed`.
+    session: Option<String>,
+}
+
+/// Which backend session a retry's coding worker continues, or why it starts fresh.
+///
+/// The session is that of the worker the retry replaces — the run's most recent worker —
+/// and only if it was a coding worker on this run's backend that reported an id
+/// [`aftman_core::activity::is_valid_session_id`] accepts. Never a verifier's: its session
+/// is not the coding session, and reaching past it to an older coding worker would resume
+/// a turn that ended before the tree was judged. `workers` is one run's, so a session is
+/// never continued across runs. Pure, and the runtime's alone: it decides *how* a `Retry`
+/// policy chose is carried out, never whether there is one (`docs/04-workers.md` §2.1).
+///
+/// # Errors
+/// The [`FreshStart`] reason when there is nothing to continue.
+pub fn retry_session(
+    enabled: bool,
+    backend_resumes: bool,
+    kind: WorkerKind,
+    workers: &[WorkerRecord],
+) -> Result<(WorkerId, String), FreshStart> {
+    if !enabled {
+        return Err(FreshStart::Disabled);
+    }
+    if !backend_resumes {
+        return Err(FreshStart::BackendCannotResume);
+    }
+    let previous = workers.last().ok_or(FreshStart::NoPreviousWorker)?;
+    if previous.task != TaskKind::Code {
+        return Err(FreshStart::PreviousWasVerifier);
+    }
+    if previous.kind != kind {
+        return Err(FreshStart::DifferentBackend);
+    }
+    previous
+        .activity
+        .as_ref()
+        .and_then(|activity| activity.backend_session_id.as_deref())
+        .filter(|id| aftman_core::activity::is_valid_session_id(id))
+        .map(|id| (previous.id, id.to_owned()))
+        .ok_or(FreshStart::NoSessionId)
+}
+
+/// The most characters of a policy reason a resumed worker is shown.
+pub const RESUME_REASON_CHARS: usize = 500;
+
+/// A policy reason as a resumed worker is shown it: one line, bounded.
+fn resume_reason(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= RESUME_REASON_CHARS {
+        return flat;
+    }
+    let mut capped = truncate_chars(&flat, RESUME_REASON_CHARS - 1);
+    capped.push('…');
+    capped
+}
+
+/// The mission sent to a coding worker that continues the session of the one it replaces.
+///
+/// A new turn in a conversation that already holds the job and everything the previous
+/// turn did, so it is not the code mission again: that would restate, as if new, a task the
+/// agent has already worked on. It says that the supervisor ended the previous turn and
+/// why (policy's reason for the retry), re-anchors on the job verbatim, and tells the agent
+/// to look at the tree as it is now rather than as its own history says. Assembled
+/// deterministically and stored verbatim, like every mission (`docs/04-workers.md` §2.1).
+///
+/// `stopped_because` is the reason of the `Stop` policy selected the cycle before, when it
+/// did. For a backend with no live input channel that `Stop` is what a `Steer` became
+/// (`docs/05-responsibilities.md` §6.5), and its reason is what the steer would have said:
+/// carried here as guidance, it is the "stop, then resume with guidance" doc 04 §5
+/// promises.
+#[must_use]
+pub fn resume_mission(job: &Job, retry_reason: &str, stopped_because: Option<&str>) -> String {
+    let guidance = stopped_because.map_or_else(String::new, |why| {
+        format!(
+            "Guidance: the supervisor stopped your previous turn because: {}. Take that into \
+             account in this one.\n",
+            resume_reason(why)
+        )
+    });
+    format!(
+        "The supervisor ended your previous turn in this session and is continuing it with \
+         this one.\n\n\
+         Why: {}\n{guidance}\n\
+         The job has not changed; it is repeated below. Before you continue, look at the \
+         repository at {} as it is now: do not assume that what your previous turn changed or \
+         ran is still in place, and do not repeat an approach that has not worked.\n\n\
+         ## Job\n{}\n\n\
+         ## Worker contract\n\
+         You are being supervised. Report progress through normal tool use and output.\n\
+         Do not claim a test passed unless you ran it in this turn.\n",
+        resume_reason(retry_reason),
+        job.repo.display(),
+        job.prompt
+    )
+}
+
 /// The mission sent to an independent verifier.
 ///
 /// The verifier is told explicitly not to trust the coding agent's reports, and not
@@ -3995,11 +4152,15 @@ mod tests {
                     && v.chars().count() <= super::MAX_LAUNCH_VALUE_CHARS)
         );
     }
-    use super::{code_mission, verify_mission};
-    use aftman_core::job::{Job, JobSource, JobSummary};
+    use super::{RESUME_REASON_CHARS, code_mission, resume_mission, retry_session, verify_mission};
+    use aftman_core::activity::StreamActivity;
+    use aftman_core::ids::WorkerId;
+    use aftman_core::job::{Job, JobSource, JobSummary, TaskKind, WorkerKind};
+    use aftman_core::log::BoundedLog;
     use aftman_core::observation::{
         Counters, GitEvidence, Observation, TestResult, TestSource, TestStatus,
     };
+    use aftman_core::worker::{FreshStart, WorkerRecord};
     use std::path::PathBuf;
 
     fn job() -> Job {
@@ -4034,6 +4195,159 @@ mod tests {
             observation_note: None,
             output: None,
         }
+    }
+
+    fn record(kind: WorkerKind, task: TaskKind, session: Option<&str>) -> WorkerRecord {
+        let mut record = WorkerRecord::new(
+            WorkerId::new(),
+            kind,
+            task,
+            "m",
+            BoundedLog::new(64, 64),
+            false,
+        );
+        record.activity = session.map(|id| StreamActivity {
+            backend_session_id: Some(id.to_owned()),
+            ..StreamActivity::default()
+        });
+        record
+    }
+
+    #[test]
+    fn a_retry_continues_the_session_of_the_coding_worker_it_replaces() {
+        let previous = record(WorkerKind::Claude, TaskKind::Code, Some("sess-1"));
+        let id = previous.id;
+        assert_eq!(
+            retry_session(true, true, WorkerKind::Claude, &[previous]),
+            Ok((id, "sess-1".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_retry_starts_fresh_and_says_why() {
+        let code = |session| record(WorkerKind::Claude, TaskKind::Code, session);
+        let claude = WorkerKind::Claude;
+        // Off, which is the default.
+        assert_eq!(
+            retry_session(false, true, claude, &[code(Some("s"))]),
+            Err(FreshStart::Disabled)
+        );
+        // A backend with no session to continue.
+        assert_eq!(
+            retry_session(true, false, WorkerKind::Pi, &[code(Some("s"))]),
+            Err(FreshStart::BackendCannotResume)
+        );
+        // Nothing before it.
+        assert_eq!(
+            retry_session(true, true, claude, &[]),
+            Err(FreshStart::NoPreviousWorker)
+        );
+        // No id, or one that may not be handed back.
+        assert_eq!(
+            retry_session(true, true, claude, &[code(None)]),
+            Err(FreshStart::NoSessionId)
+        );
+        assert_eq!(
+            retry_session(true, true, claude, &[code(Some("-rf"))]),
+            Err(FreshStart::NoSessionId)
+        );
+        // Another backend's session.
+        assert_eq!(
+            retry_session(
+                true,
+                true,
+                claude,
+                &[record(WorkerKind::Agy, TaskKind::Code, Some("conv"))]
+            ),
+            Err(FreshStart::DifferentBackend)
+        );
+    }
+
+    #[test]
+    fn a_verifiers_session_is_never_continued_nor_reached_past() {
+        // The verifier reported an id: it is not the coding session.
+        let verifier = record(WorkerKind::Claude, TaskKind::Verify, Some("verifier-sess"));
+        assert_eq!(
+            retry_session(
+                true,
+                true,
+                WorkerKind::Claude,
+                std::slice::from_ref(&verifier)
+            ),
+            Err(FreshStart::PreviousWasVerifier)
+        );
+        // Nor is the coding session before it: that turn ended before the tree was judged.
+        let coder = record(WorkerKind::Claude, TaskKind::Code, Some("code-sess"));
+        assert_eq!(
+            retry_session(true, true, WorkerKind::Claude, &[coder, verifier]),
+            Err(FreshStart::PreviousWasVerifier)
+        );
+    }
+
+    #[test]
+    fn the_resumed_mission_is_a_new_turn_anchored_on_the_job() {
+        let mission = resume_mission(&job(), "active worker appears stuck", None);
+        assert!(!mission.contains("Guidance"), "{mission}");
+        assert!(mission.contains("ended your previous turn"), "{mission}");
+        assert!(
+            mission.contains("Why: active worker appears stuck"),
+            "{mission}"
+        );
+        assert!(
+            mission.contains("Add request retries with backoff"),
+            "{mission}"
+        );
+        assert!(mission.contains("/repo"), "{mission}");
+        assert!(
+            mission.contains("unless you ran it in this turn"),
+            "{mission}"
+        );
+        // Not the code mission again.
+        assert!(
+            !mission.contains("You are working in the repository"),
+            "{mission}"
+        );
+    }
+
+    #[test]
+    fn the_resumed_mission_bounds_the_reason() {
+        let long = format!("line one\nline two {}", "x".repeat(RESUME_REASON_CHARS * 2));
+        let mission = resume_mission(&job(), &long, Some(&long));
+        let why = mission
+            .lines()
+            .find(|line| line.starts_with("Why: "))
+            .unwrap_or_default();
+        assert!(why.contains("line one line two"), "flattened: {why}");
+        assert_eq!(why.chars().count(), "Why: ".len() + RESUME_REASON_CHARS);
+        assert!(why.ends_with('…'));
+        let guidance = mission
+            .lines()
+            .find(|line| line.starts_with("Guidance: "))
+            .unwrap_or_default();
+        assert!(
+            guidance.chars().count() < RESUME_REASON_CHARS + 120,
+            "bounded: {guidance}"
+        );
+    }
+
+    #[test]
+    fn a_stop_reason_is_carried_as_guidance() {
+        let mission = resume_mission(
+            &job(),
+            "retrying the stopped worker",
+            Some("work appears inconsistent with repository instructions"),
+        );
+        assert!(
+            mission.contains(
+                "Guidance: the supervisor stopped your previous turn because: work appears \
+                 inconsistent with repository instructions."
+            ),
+            "{mission}"
+        );
+        assert!(
+            mission.contains("Why: retrying the stopped worker"),
+            "{mission}"
+        );
     }
 
     #[test]

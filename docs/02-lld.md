@@ -85,6 +85,7 @@ pub struct RunConfig {                  // resolved for one run; env/config merg
     pub max_assessments: u32,           // default 400
     pub steering_enabled: bool,
     pub max_steers_per_worker: u32,     // default 1
+    pub resume_on_retry: bool,          // default false; --resume-on-retry; 04-workers.md §2.1
 }
 
 pub enum FactoryStatus {
@@ -118,6 +119,15 @@ pub struct WorkerRecord {
     pub activity: Option<StreamActivity>, // decoded structured stream; None if the backend has none
     pub steers: Vec<SteerRecord>,
     pub artifact_ref: Option<String>,   // herdr pane id / agent name, for the surface
+    pub resume: Option<RetryContinuity>, // a Retry's coding worker only; see below
+}
+
+// How a retry's coding worker began (04-workers.md §2.1). Names a worker, never the
+// backend's session id, which stays on the earlier worker's `activity`.
+pub enum RetryContinuity { Resumed { from: WorkerId }, Fresh { reason: FreshStart } }
+pub enum FreshStart {
+    Disabled, BackendCannotResume, NoPreviousWorker, PreviousWasVerifier,
+    DifferentBackend, NoSessionId,
 }
 ```
 
@@ -705,7 +715,7 @@ Variant notes, because three of these were previously cited in prose without exi
 
 - `RunCreated` — payload `{repo, launch?}`. `launch` is the opaque, bounded
   `RuntimeDeps::launch` map (how the worker was launched: `permissions`, `external_sandbox`,
-  `steering`); see §11. Core never reads it.
+  `steering`, `resume_on_retry`); see §11. Core never reads it.
 - `WorkerTerminated` — payload `{worker_id, cause, reason, ...}`. `cause: "orphaned"` (written by
   restart recovery for a worker its dead supervisor left behind) adds `pgid`, `result`
   (`killed` | `already_gone` | `unverified`) and `detail`.
@@ -723,6 +733,7 @@ Payloads added for the control plane (every payload also carries `schema_version
 | Kind | Fields |
 | --- | --- |
 | `WorkerOutput` | `worker_id`, `text` (only the bytes that arrived since the previous flush, at most `WORKER_OUTPUT_EVENT_CAP_BYTES` = 8192, newest kept, cut on a character boundary), `bytes` (how many new bytes arrived), `truncated` (`bytes` > `text` length), `exit` (the worker's final flush). Never emitted empty, so **the end of a worker is signalled by `WorkerCompleted` / `WorkerTerminated`, not by the presence of an `exit: true` output event** (a worker whose last bytes were already flushed has none). Every path that ends a worker (completion, cancel, `Stop`, supersede, run end) reaps it and then flushes what remains. Deliberately left out of the event summaries fed to the model: summaries carry no payload text, and output must not be echoed into the model-facing history through the log. |
+| `WorkerStarted` | `worker_id`, `kind`, `task`, `mission_excerpt` (≤ 200 chars), `supports_steering`, and for a coding worker a `Retry` started, `resume`: the serialized `RetryContinuity` — `{"outcome": "resumed", "from": <worker id>}` or `{"outcome": "fresh", "reason": <FreshStart>}` (doc 04 §2.1). Never the backend's session id: that is an argv value, not evidence, and stays on the earlier worker's `activity`. |
 | `WorkerSteered` | `source` (`supervisor` \| `human`), `worker_id`, `outcome`, `accepted`, and for a human steer `excerpt` (≤ 200 chars). |
 | `WorkerCompleted` | `worker_id`, `outcome`, `success` (about the **exit code**), `empty` (about whether it said anything: no prose, no tool calls and no tokens for a structured backend; no output at all for one without a stream). The two are different questions — a worker that exits 0 having done nothing is not a completed job — and a surface should show both. See [10-live-validation.md](10-live-validation.md) step 2 for the case that motivated it. |
 | `WorkerTerminated` | Uniform: `worker_id`, `cause` (`stopped` for a `Stop` directive, `cancelled`, `superseded` for a `Retry`, `run_ended` when the run ended with a worker still live), `reason`. A worker that had already completed when its stop was seen is recorded by `WorkerCompleted` instead. |
@@ -950,6 +961,7 @@ pub trait Worker: Send + Sync {
     fn kind(&self) -> WorkerKind;
     fn supports_steering(&self) -> bool;
     fn artifact_ref(&self) -> Option<String> { None }
+    fn can_resume(&self) -> bool { false }   // honours WorkerCtx::resume; claude and agy
 
     async fn run(&self, ctx: WorkerCtx, emit: WorkerEventSink) -> Result<WorkerOutcome>;
     async fn steer(&self, message: &str) -> Result<SteerOutcome>;
@@ -962,6 +974,7 @@ pub struct WorkerCtx {
     pub mission: String,
     pub timeout: Duration,
     pub model: Option<String>,
+    pub resume: Option<String>,          // backend session to continue; argv only, never evidence
     pub allowed_tools: Option<Vec<String>>,
     pub env: WorkerEnv,                  // scrubbed; see §10
 }
@@ -1046,7 +1059,7 @@ Methods (every params struct rejects unknown fields; a method with no params acc
 | --- | --- | --- |
 | `daemon.status` | none | `{version, uptime_secs, pid, runs_total, runs_active}` |
 | `daemon.stop` | none | `{ok}` (graceful shutdown) |
-| `run.start` | `repo, job` + optional `worker, cmd, permissions, effort, steer, external_sandbox, model, verify, ensemble, simulate_model, env` (the flags of `aftman run`) | `{run_id}` |
+| `run.start` | `repo, job` + optional `worker, cmd, permissions, effort, steer, external_sandbox, model, verify, ensemble, resume_on_retry, simulate_model, env` (the flags of `aftman run`) | `{run_id}` |
 | `run.list` | `status?[], limit?, cursor?` | `{runs: RunSummary[], next_cursor}` |
 | `run.get` | `run_id` | `RunState` |
 | `run.events` | `run_id, from_seq?, limit?` | `{events: EventEnvelope[], has_more}` |

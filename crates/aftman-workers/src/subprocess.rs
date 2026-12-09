@@ -296,11 +296,19 @@ impl SubprocessWorker {
             } => {
                 let mission_file = mission_dir.join(format!("mission-{}.md", ctx.id));
                 let guard = MissionFile(mission_file.clone());
-                let spec = build(self.kind, &ctx.mission, options, &mission_file, &ctx.repo)
-                    .map_err(|error| WorkerError::Launch {
-                        kind: self.kind.as_str().to_owned(),
-                        message: error.to_string(),
-                    })?;
+                let turn = crate::backends::Turn::of(ctx);
+                let spec = build(
+                    self.kind,
+                    &ctx.mission,
+                    options,
+                    &turn,
+                    &mission_file,
+                    &ctx.repo,
+                )
+                .map_err(|error| WorkerError::Launch {
+                    kind: self.kind.as_str().to_owned(),
+                    message: error.to_string(),
+                })?;
                 Ok((spec, Some(guard)))
             }
         }
@@ -851,6 +859,13 @@ impl Worker for SubprocessWorker {
         self.steering_available()
     }
 
+    /// `claude` and `agy` built per run continue a session `WorkerCtx::resume` names; a
+    /// fixed argv cannot take one, so it never claims to.
+    fn can_resume(&self) -> bool {
+        matches!(self.source, SpecSource::Backend { .. })
+            && matches!(self.kind, WorkerKind::Claude | WorkerKind::Agy)
+    }
+
     async fn run(
         &self,
         ctx: WorkerCtx,
@@ -1287,6 +1302,7 @@ mod tests {
             output,
             activity: Arc::new(Mutex::new(None)),
             ledger: None,
+            resume: None,
         }
     }
 
@@ -2228,6 +2244,23 @@ while read -r extra; do :; done"#
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push("clear".into());
         }
+    }
+
+    #[test]
+    fn only_claude_and_agy_built_per_run_say_they_can_resume() {
+        let dir = std::env::temp_dir();
+        for (kind, expected) in [
+            (WorkerKind::Claude, true),
+            (WorkerKind::Agy, true),
+            (WorkerKind::Pi, false),
+            (WorkerKind::Generic, false),
+        ] {
+            let worker = SubprocessWorker::backend(kind, BackendOptions::default(), dir.clone());
+            assert_eq!(worker.can_resume(), expected, "{kind:?}");
+        }
+        // A fixed argv cannot take a session id, so it never claims to.
+        let fixed = SubprocessWorker::new(WorkerKind::Claude, spec("true"));
+        assert!(!fixed.can_resume());
     }
 
     fn generic_worker(template: &str, mission_dir: &std::path::Path) -> SubprocessWorker {

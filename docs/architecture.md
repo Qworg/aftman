@@ -544,7 +544,8 @@ Stop   otherwise
 ```
 
 So a backend that cannot take mid-turn input degrades to stop-and-retry with the same
-thresholds. This is why a backend's `supports_steering` must be honest.
+thresholds — and, under `--resume-on-retry`, the retry resumes the stopped session with the
+stop's reason as guidance (doc 04 §2.1). This is why a backend's `supports_steering` must be honest.
 
 ---
 

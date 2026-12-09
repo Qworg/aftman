@@ -39,7 +39,9 @@ on 2026-12-08 (`crates/aftman-workers/tests/fixtures/README.md`): a failed run p
 resumed session for `agy` and `claude`, and a `pi --mode rpc` session with a steer. `pi --mode rpc`
 is still verified per machine by the probe before `--steer` may use it (§12).
 `aftman doctor` re-checks every flag these backends pass against the installed CLI's `--help`,
-deriving the list from the argv the backend builds, so drift shows up before a run does.
+deriving the list from the argv the backend builds — for a coding worker and for a verifier, so
+a flag only one of them passes is checked too (`backends::preflight_flags`) — so drift shows up
+before a run does.
 
 **`pi`'s model matters as much as its version.** One model answered with `content: []` and
 `"totalTokens": 0`: a well-formed stream containing no prose and no tool calls, so the worker "ran"
@@ -68,8 +70,96 @@ The distinction that matters is whether the agent can accept mid-turn input.
   and degrades to `stop`/`retry`. This is not a limitation to be papered over: an honest `False`
   is better than a `Steer` that silently does nothing.
 
+  Concretely, as built: the built-in rules that would steer (`core.worker-health:stuck` /
+  `:off-track`, `repository.instructions:drift`) propose `Stop` with the same reason instead
+  (`docs/05-responsibilities.md` §6.5); the run parks in `Stopped`; the next cycle
+  `core.completion:retry-stopped` proposes `Retry` ("retrying the stopped worker"). With
+  `--resume-on-retry` and a backend that can resume (`claude`, `agy`), that retry continues the
+  stopped worker's session and its new turn carries the `Stop`'s reason as guidance (§2.1) —
+  the "stop, then resume with guidance" of §5. Without it, the retry is a fresh worker with the
+  code mission. **No policy change was needed for this**: the decision (stop, then retry) is
+  policy's as before, and the runtime only carries out the `Retry` it selected. The one policy
+  edit is the wording of `retry-stopped`'s reason, which said "with a fresh agent" and is no
+  longer always true. A *declarative* rule with `propose = "steer"` is different: on a
+  non-steerable backend it is suppressed (`CapabilityUnavailable`, recorded in
+  `DIRECTIVE_SELECTED`), not turned into a `Stop` — policy will not stop a worker a rule author
+  only asked to steer.
+
 `aftman doctor` prints the matrix above for the configured backend so the operator knows what
 supervision they actually have.
+
+### 2.1 Resuming on a retry (`--resume-on-retry`)
+
+`claude` and `agy` keep a session that a later run of the CLI can continue (§4, §5). With
+`--resume-on-retry` (or `[workers] resume_on_retry = true` in `config.toml`; **off by default**,
+because a retry with the whole earlier context tends to repeat the same mistake;
+[07-surfaces.md §4](07-surfaces.md)), the coding worker a `Retry` starts continues the session of
+the worker it replaces.
+
+**Policy is unchanged.** Whether there is a retry is policy's decision, as before; the setting is
+read only by the runtime, when it executes the `Retry` policy selected, and it changes *how* the
+new worker starts, never whether one does (`runtime::retry_session`, a pure function).
+
+**Which session.** The one of the worker the retry replaces — the run's most recent worker, after
+a superseded one has been stopped and reaped — and only if all of these hold, checked in this
+order, each failure recorded as the reason (`FreshStart`):
+
+| Reason a retry starts fresh | When |
+| --- | --- |
+| `disabled` | `--resume-on-retry` is off |
+| `backend_cannot_resume` | the backend keeps no session aftman can continue (`Worker::can_resume` is false: `pi`, which runs `--no-session`; `generic`; the simulation) |
+| `no_previous_worker` | nothing ran before the retry |
+| `previous_was_verifier` | the worker it replaces was a verifier. A verifier's session is never continued — it is not the coding session — and the coding session before it is not reached for either: that turn ended before the tree was judged |
+| `different_backend` | the worker it replaces ran on another backend |
+| `no_session_id` | that worker reported no session id `activity::is_valid_session_id` accepts (§5) |
+
+Sessions are never continued across runs: the candidates are one run's workers.
+
+**What the resumed worker is sent.** Not the code mission again: the session already holds the
+job and everything the previous turn did, and restating the task as if new invites the agent to
+start over as it did before. The mission is a new turn (`runtime::resume_mission`), stored
+verbatim like every mission:
+
+```text
+The supervisor ended your previous turn in this session and is continuing it with this one.
+
+Why: <the Retry's reason, one line, at most 500 characters>
+Guidance: the supervisor stopped your previous turn because: <the Stop's reason>. Take that
+into account in this one.
+
+The job has not changed; it is repeated below. Before you continue, look at the repository at
+<path> as it is now: do not assume that what your previous turn changed or ran is still in
+place, and do not repeat an approach that has not worked.
+
+## Job
+<the job, verbatim>
+
+## Worker contract
+You are being supervised. Report progress through normal tool use and output.
+Do not claim a test passed unless you ran it in this turn.
+```
+
+The `Guidance` line is there only when the cycle before the retry selected a `Stop`
+(`runtime::resume_mission`'s `stopped_because`, read from the previous selected directive):
+for a non-steerable backend that `Stop` is what a `Steer` became (§2), and its reason is the
+message the steer would have delivered. Both reasons are policy's own text (a rule's), never
+worker output, and each is flattened to one line and held to 500 characters. The contract says *turn*, not
+*session*: in a resumed session, an earlier turn's test run is in the agent's history and is not
+evidence about the tree now. A retry that starts fresh is sent the code mission (§3.3), as before.
+
+**How it is recorded.** `WorkerRecord::resume` and the `WorkerStarted` event's `resume` field carry
+a `RetryContinuity` for every coding worker a `Retry` starts — `resumed` with the worker it
+continued (`from`), or `fresh` with the reason — and are absent for every other worker. The
+backend's **session id is not recorded with it**: it is an argument for the CLI, not evidence. It
+lives only on the earlier worker's `activity` (never projected into anything a model sees, §5),
+reaches the new worker as `WorkerCtx::resume`, and is checked again by the argv builder before it
+becomes an argument (`backends::resume_id`), which also refuses one for a verifier.
+
+**Not verified live:** the recordings resume a session that ended normally. A worker policy
+stopped was interrupted mid-turn (`SIGINT`, then the group killed after the grace); whether each
+CLI resumes such a session cleanly is not recorded. If it does not, the resumed worker fails like
+any other, and a later retry of it starts fresh unless that failed worker reported a session id
+of its own.
 
 ## 3. `pi`
 
@@ -290,6 +380,7 @@ explicit does not make output trustworthy (§7) but it makes an honest worker's 
 ```bash
 agy --print="<mission>" \
     --output-format stream-json \
+    --print-timeout <worker_timeout less headroom> \
     --model <model> \
     --effort <low|medium|high|xhigh|max> \
     [--sandbox] [--add-dir <dir>]
@@ -313,8 +404,20 @@ kernel truncate it or the launch fail opaquely.
 
 - `stream-json` emits one JSON object per event; `json` emits a single final object. Aftman uses
   `stream-json` so the output tail exists while the worker is still running.
-- `--print` runs a single non-interactive turn. `--print-timeout` bounds it; aftman sets this to
-  `worker_timeout` so the CLI and the supervisor agree on the clock rather than fighting.
+- `--print` runs a single non-interactive turn. `--print-timeout` bounds it, and aftman passes
+  it on every `agy` worker so the CLI and the supervisor agree on the clock rather than fighting.
+  **The CLI's limit runs out first:** it is the worker's `worker_timeout` (`WorkerCtx::timeout`)
+  less a tenth of it, at most 30 s (`backends::print_timeout`; 2670s for the default 45 min),
+  written as Go reads a duration (`2670s`, or `1350ms` below whole seconds). When it expires
+  `agy` ends the turn itself: it terminates the background tasks it started, returns the partial
+  result, and says why — `result.status: ERROR`, `finished_reason: print_timeout`, exit 3
+  (`agy/failed-print-timeout.jsonl`). That is decoded like any failed run: the worker ends
+  `Failed` (exit 3), its activity keeps what the turn did, and its `terminal_error` reads
+  `print_timeout: print timeout after …`. Had the supervisor's clock run out first, the process
+  group would have been killed with nothing said. The supervisor's own limit is unchanged and
+  never extended: it stays the backstop for a CLI that does not stop. Without `--print-timeout`,
+  agy 1.5.25 waits for its background tasks with no limit of its own (its changelog), so the
+  flag also bounds those. `aftman doctor` checks the flag against `--help` with the rest.
 - `--json-schema <schema|file>` constrains the **final** result only, and is used by aftman for the
   *verifier* mission (§6), not for coding missions.
 - `--conversation <id>` / `--continue` support resume, which is how a `Retry` reuses context when
@@ -323,7 +426,7 @@ kernel truncate it or the launch fail opaquely.
   `session-resumed.jsonl`): the id is `conversation_id`, on the `init` event and on `result`, and
   the resumed run reports the same one with `num_turns` 2. The decoder keeps it as
   `StreamActivity::backend_session_id` (an empty `conversation_id`, which an unknown-model failure
-  reports, is no id). `--resume-on-retry` itself is not built yet.
+  reports, is no id). A resumed worker runs `--conversation <id>` (§2.1).
 - `--input-format stream-json` accepts NDJSON turns on stdin. It allows *follow-up* turns but does
   not deliver input mid-turn, so `supports_steering = false`.
 
@@ -353,15 +456,24 @@ rather than blocking. See §8.1 for the full posture mapping.
   continuity. `--bg/--background` starts a detached session and returns an id that can be resumed
   later. Recorded on claude 2.1.340 (`claude/session-first.jsonl`, `session-resumed.jsonl`): the
   id is `session_id` on `system/init` and on `result`, and `--resume` with it continued the
-  session under the same id. The decoder keeps it as `StreamActivity::backend_session_id`.
-- `--no-session-persistence` is used for verifier missions, which must not pollute the coding
-  session.
+  session under the same id. The decoder keeps it as `StreamActivity::backend_session_id`. A
+  resumed worker runs `--resume <id>` before the `--` that the mission still follows (§2.1).
+- `--no-session-persistence` is passed to every **verifier** worker (`backends::Turn::verifier`,
+  set from `WorkerCtx::task`), so a verifier's session is never written to disk: it is not the
+  coding session, nothing may resume it, and it must not pollute the operator's session list. The
+  flag is valid only with `-p`, which every `claude` worker runs. A coding worker's session
+  persists, because a retry may resume it (§2.1). `agy` has no equivalent: no session-persistence
+  switch appears among the flags of the agy 1.5.25 binary (read from the binary, not run), so an
+  `agy` verifier's conversation is kept by agy like any other. Aftman never resumes it (§2.1),
+  which is the part that matters to supervision; the conversation itself stays in agy's history.
 - No mid-turn input channel: `supports_steering = false`. A `Steer` degrades to
   stop-then-resume-with-guidance only if `--resume-on-retry` is enabled; otherwise stop/retry.
+  As built for `claude` and `agy` alike: policy's `Stop`, then its `Retry`, and the resumed turn
+  carries the `Stop`'s reason (§2, §2.1).
 
 **The backend session id** (`agy`'s `conversation_id`, `claude`'s `session_id`; `pi` runs
-`--no-session` and has none) is kept for a later `--resume-on-retry`, which will hand it back to the
-CLI as an argument, and it fails closed: not resuming is safe, resuming the wrong session is not.
+`--no-session` and has none) is kept for a later `--resume-on-retry`, which hands it back to the
+CLI as an argument (§2.1), and it fails closed: not resuming is safe, resuming the wrong session is not.
 The id kept is the **first** the stream names — `claude`'s `system/init`, `agy`'s `init`, which
 the CLI writes before the agent has run anything — and only if it is 1–128 characters of
 `[A-Za-z0-9_-]` not starting with `-` (`activity::is_valid_session_id`). Every later id must

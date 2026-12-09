@@ -959,6 +959,32 @@ fn doctor_notes_a_provider_no_check_can_be_shown() {
 }
 
 #[test]
+fn doctor_shows_the_resume_on_retry_setting() {
+    // `docs/04-workers.md` §2.1: off unless `[workers] resume_on_retry` or the run flag.
+    let sb = Sandbox::new();
+    let off = sb.run(&["doctor"]);
+    assert!(off.stdout.contains("resume on retry off"), "{}", off.stdout);
+    let config = sb.dir.path().join("xdgconfig/aftman");
+    std::fs::create_dir_all(&config).expect("config dir");
+    std::fs::write(
+        config.join("config.toml"),
+        "[workers]\nresume_on_retry = true\n",
+    )
+    .expect("config");
+    let on = sb.run(&["doctor"]);
+    assert!(on.stdout.contains("resume on retry on"), "{}", on.stdout);
+    // A misspelt key is a problem, not a setting silently not applied.
+    std::fs::write(
+        config.join("config.toml"),
+        "[workers]\nresume_on_retyr = true\n",
+    )
+    .expect("config");
+    let typo = sb.run(&["doctor"]);
+    assert!(typo.stdout.contains("resume_on_retyr"), "{}", typo.stdout);
+    assert!(typo.stdout.contains("NOT READY"), "{}", typo.stdout);
+}
+
+#[test]
 fn purge_responsibilities_usage_and_doctor() {
     let sb = Sandbox::new();
     let out = sb.run(&sb.run_args(&[]));

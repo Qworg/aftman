@@ -270,6 +270,11 @@ pub struct RunStartParams {
     /// `[ensemble]` table, whose other keys still apply. `false` leaves the table to decide.
     #[serde(default)]
     pub ensemble: bool,
+    /// `--resume-on-retry`: a retry's coding worker continues the session of the worker it
+    /// replaces, where the backend can (`docs/04-workers.md` §2.1). Turns it on for this run
+    /// over the daemon's `[workers] resume_on_retry`; `false` leaves the file to decide.
+    #[serde(default)]
+    pub resume_on_retry: bool,
     #[serde(default)]
     pub simulate_model: bool,
     /// Environment variables the client forwards to this run's worker.
@@ -301,6 +306,7 @@ impl RunStartParams {
             model: None,
             verify: None,
             ensemble: false,
+            resume_on_retry: false,
             simulate_model: false,
             env: BTreeMap::new(),
         }

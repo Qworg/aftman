@@ -283,6 +283,7 @@ pub async fn doctor(
         }
     }
     ensemble_section(ctx, &mut problems)?;
+    retries_section(ctx, &mut problems)?;
     outln!()?;
     outln!(
         "git         {} (not needed by aftman; repositories are read in-process)",
@@ -307,6 +308,35 @@ pub async fn doctor(
     }
     outln!("ready for a live run")?;
     Ok(exit::FINISHED)
+}
+
+/// What a retry does with the session of the worker it replaces, as a run would load it
+/// (`docs/04-workers.md` §2.1).
+fn retries_section(ctx: &Ctx, problems: &mut bool) -> Result<(), CliError> {
+    outln!()?;
+    outln!("retries")?;
+    match crate::factory::load_workers_from(ctx.inputs.config_file.as_deref()) {
+        Ok(settings) => {
+            outln!(
+                "  resume on retry {} ([workers] resume_on_retry; --resume-on-retry turns it on \
+                 for one run)",
+                if settings.resume_on_retry {
+                    "on"
+                } else {
+                    "off"
+                }
+            )?;
+            outln!(
+                "                  continues claude (--resume) and agy (--conversation); pi and \
+                 generic always start fresh"
+            )?;
+        }
+        Err(error) => {
+            outln!("  INVALID     {error}")?;
+            *problems = true;
+        }
+    }
+    Ok(())
 }
 
 /// The `[ensemble]` table as a run would load it (`docs/06-ensemble.md` §12).
@@ -526,8 +556,8 @@ fn help_mentions(help: &str, flag: &str) -> bool {
 /// One agent CLI: present, which version, and whether it still accepts every flag aftman
 /// passes.
 ///
-/// The flag list comes from the argv the backend itself builds
-/// (`aftman_workers::backends::spec_flags`), so it cannot drift from what a run would pass —
+/// The flag list comes from the argv the backend itself builds, for every kind of turn
+/// (`aftman_workers::backends::preflight_flags`), so it cannot drift from what a run would pass —
 /// which is exactly the failure this is here to catch.
 fn worker_line(kind: WorkerKind, problems: &mut bool) -> Result<(), CliError> {
     let name = kind.as_str();
@@ -551,7 +581,11 @@ fn worker_line(kind: WorkerKind, problems: &mut bool) -> Result<(), CliError> {
         .and_then(|program| crate::verified::installed_version(&program, &[]))
         .unwrap_or_else(|| "version unknown".to_owned());
     let help = capture(&spec.program, &["--help"]).unwrap_or_default();
-    let flags = aftman_workers::backends::spec_flags(&spec.args);
+    // Every kind of turn's flags, so one only a verifier passes is checked too.
+    let flags = match aftman_workers::backends::preflight_flags(kind, "preflight") {
+        Some(Ok(flags)) => flags,
+        _ => aftman_workers::backends::spec_flags(&spec.args),
+    };
     let missing: Vec<&str> = flags
         .iter()
         .filter(|flag| !help_mentions(&help, flag))

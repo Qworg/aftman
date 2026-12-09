@@ -108,7 +108,7 @@ commands relevant to supervision:
 | Command | Purpose |
 | --- | --- |
 | `{"id":"1","type":"prompt","message":"<mission>"}` | Start the work |
-| `{"type":"steer","message":"<msg>"}` | Queue guidance into the running agent |
+| `{"id":"steer-<n>","type":"steer","message":"<msg>"}` | Queue guidance into the running agent; the id is repeated in pi's answer |
 | `{"type":"follow_up","message":"<msg>"}` | Queue work for after the current run |
 | `{"type":"abort"}` | Stop the current turn |
 | `{"type":"get_state"}` | Session id, model, working directory |
@@ -127,6 +127,30 @@ SteerOutcome::Delivered       // only for backends that acknowledge delivery
 SteerOutcome::Rejected(reason)
 SteerOutcome::Unsupported
 ```
+
+**A steer at the settle.** pi queues a steer whenever it reads one — also after the agent has
+settled, when nothing will take it from the queue (pi 1.8.0 `AgentSession._queueSteer`), and the
+session is closed at the settle. So `steer()` does not report `Queued` when the write succeeds:
+it waits (at most 5 s, `STEER_ACK_TIMEOUT`) for pi's `response` carrying the steer's id, and
+reads it in stream order:
+
+| pi's answer | Outcome |
+| --- | --- |
+| `success: true`, `queued`, before `agent_settled` | `Queued` |
+| `success: true`, `queued`, after `agent_settled` | `Rejected` ("the agent had already settled …") |
+| `success: true`, `handled` (an input handler consumed it) | `Rejected` |
+| `success: false` | `Rejected` with pi's error |
+| none, and the session settled or its stream ended | `Rejected` (not delivered) |
+| none within 5 s, session still running | `Queued` (written, unacknowledged; logged) |
+
+A steer requested once the stream has said `agent_settled` is refused without being written.
+One race is left that no answer can show: pi answers `queued` while the agent is still running,
+then settles without taking the steer (its `agent_settled` extension handlers run after its last
+look at the queue). `Queued` was true when it was said and is not revised; instead the last
+`queue_update` before `agent_settled` (pi's whole steering queue) is checked, and a non-empty
+queue puts a line in the worker's output — *"the agent settled with N steering message(s) it
+had not taken; pi will not deliver them"* — so a person and a model judging the worker both see
+the guidance was lost. Queued still never means delivered.
 
 `SteerRecord` stores the outcome, the raw response, and the queue depth at send time. Policy may
 steer the same worker at most `max_steers_per_worker` times (default 1), because a queue that

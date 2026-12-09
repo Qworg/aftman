@@ -121,6 +121,11 @@ impl StreamDecoder {
         self.rpc.take_dialogs()
     }
 
+    /// pi's answers to steers since the last call, by id (`crate::rpc`).
+    pub fn take_steer_answers(&mut self) -> Vec<(String, crate::rpc::SteerVerdict)> {
+        self.rpc.take_steer_answers()
+    }
+
     /// Feed a chunk. Each complete line is rendered through `emit`.
     pub fn push(&mut self, chunk: &str, emit: &mut impl FnMut(&str)) {
         self.buffer.push_str(chunk);
@@ -285,12 +290,21 @@ impl StreamDecoder {
                 if self.end.is_none() {
                     self.end = Some(SessionEnd::Settled);
                 }
+                // RPC mode only: guidance left in pi's queue at the settle is never delivered.
+                if let Some(line) = self.rpc.settled() {
+                    emit(&line);
+                }
             }
             // RPC mode only: a dialog blocks the session until it is answered.
             "extension_ui_request" => {
                 if let Some(line) = self.rpc.extension_ui_request(event) {
                     emit(&line);
                 }
+            }
+            // RPC mode only: what pi has queued, and how it answered a steer.
+            "queue_update" => self.rpc.queue_update(event),
+            "response" if event.get("command").and_then(Value::as_str) == Some("steer") => {
+                self.rpc.steer_response(event, self.end.is_some());
             }
             // RPC mode only: pi's answer to a command. The one that matters is the answer to
             // the mission's `prompt`, when it means no run will follow.

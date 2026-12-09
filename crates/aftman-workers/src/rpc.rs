@@ -16,8 +16,37 @@
 //! dialog method. The extension receives `undefined` (for select/input/editor) or `false` (for
 //! confirm)"), and the worker's output says it happened. Fire-and-forget methods are left
 //! alone. See `docs/04-workers.md` §3.2.
+//!
+//! **Steers at the settle.** A steer is written with an id, and pi's `response` repeats it.
+//! pi queues a steer whenever it arrives, also after the agent has settled, when nothing will
+//! ever take it from the queue — and the session is closed at the settle. So the answer is read
+//! against the stream's order: a steer pi acknowledged *after* `agent_settled` was not
+//! delivered and will not be. One acknowledged just before, that pi nevertheless settled
+//! without taking (its `agent_settled` handlers run after its last look at the queue), shows as
+//! a non-empty steering queue in the last `queue_update` before the settle; that is logged as
+//! undelivered.
 
 use serde_json::Value;
+
+/// How pi answered one steer, read in stream order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SteerVerdict {
+    /// Queued while the agent was still running: accepted, delivery not confirmed.
+    Queued,
+    /// Queued after `agent_settled`: nothing will take it from the queue.
+    QueuedAfterSettle,
+    /// An input handler consumed it; it never reached the agent's queue.
+    Handled,
+    /// `success: false`, with pi's reason (bounded).
+    Refused(String),
+}
+
+/// The most steer answers held before the pump collects them. Steers are written one at a
+/// time and bounded by policy; this only caps what a misbehaving stream can make us hold.
+const MAX_STEER_ANSWERS: usize = 16;
+
+/// The most of a pi error or a queued message that is kept.
+const REASON_CHARS: usize = 200;
 
 /// The `extension_ui_request` methods that block the session until they are answered.
 pub const DIALOG_METHODS: [&str; 4] = ["select", "confirm", "input", "editor"];
@@ -43,9 +72,71 @@ pub struct RpcTracker {
     dialogs: Vec<String>,
     /// Dialog requests seen, answered or not.
     dialogs_seen: usize,
+    /// Answers to steers, by id, drained by the pump.
+    steer_answers: Vec<(String, SteerVerdict)>,
+    /// pi's steering queue as its last `queue_update` gave it: its length, and the first
+    /// message (bounded) for the log.
+    steering_queue: (usize, String),
 }
 
 impl RpcTracker {
+    /// A `response` to a `steer`. `settled` is whether `agent_settled` came before it.
+    pub fn steer_response(&mut self, event: &Value, settled: bool) {
+        // An answer without an id is not to anything aftman sent: every steer carries one.
+        let Some(id) = event.get("id").and_then(Value::as_str) else {
+            return;
+        };
+        let verdict = if event.get("success").and_then(Value::as_bool) == Some(true) {
+            match event
+                .get("data")
+                .and_then(|data| data.get("disposition"))
+                .and_then(Value::as_str)
+            {
+                Some("handled") => SteerVerdict::Handled,
+                _ if settled => SteerVerdict::QueuedAfterSettle,
+                _ => SteerVerdict::Queued,
+            }
+        } else {
+            SteerVerdict::Refused(
+                event
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| "no reason given".to_owned(), one_line_reason),
+            )
+        };
+        if self.steer_answers.len() < MAX_STEER_ANSWERS {
+            self.steer_answers.push((id.to_owned(), verdict));
+        }
+    }
+
+    /// A `queue_update`: pi's whole current queues.
+    pub fn queue_update(&mut self, event: &Value) {
+        let steering = event.get("steering").and_then(Value::as_array);
+        let length = steering.map_or(0, Vec::len);
+        let first = steering
+            .and_then(|queue| queue.first())
+            .and_then(Value::as_str)
+            .map(one_line_reason)
+            .unwrap_or_default();
+        self.steering_queue = (length, first);
+    }
+
+    /// `agent_settled`. Returns the line to log if guidance was left in pi's queue.
+    pub fn settled(&mut self) -> Option<String> {
+        let (length, first) = &self.steering_queue;
+        (*length > 0).then(|| {
+            format!(
+                "✗ the agent settled with {length} steering message(s) it had not taken; pi \
+                 will not deliver them (first: \"{first}\")"
+            )
+        })
+    }
+
+    /// The steer answers read since the last call.
+    pub fn take_steer_answers(&mut self) -> Vec<(String, SteerVerdict)> {
+        std::mem::take(&mut self.steer_answers)
+    }
+
     /// An `extension_ui_request`. Returns the line to log, if the request is a dialog.
     pub fn extension_ui_request(&mut self, event: &Value) -> Option<String> {
         let method = event.get("method").and_then(Value::as_str)?;
@@ -99,15 +190,24 @@ pub fn cancel_dialog(id: &str) -> String {
 
 /// A title as one bounded line, with control characters removed.
 fn one_line(text: &str) -> String {
+    bounded_line(text, TITLE_CHARS)
+}
+
+/// A reason or a queued message as one bounded line.
+fn one_line_reason(text: &str) -> String {
+    bounded_line(text, REASON_CHARS)
+}
+
+fn bounded_line(text: &str, chars: usize) -> String {
     text.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
-        .take(TITLE_CHARS)
+        .take(chars)
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_DIALOG_ANSWERS, cancel_dialog};
+    use super::{MAX_DIALOG_ANSWERS, SteerVerdict, cancel_dialog};
     use crate::output::StreamDecoder;
     use aftman_core::job::WorkerKind;
 
@@ -158,6 +258,47 @@ mod tests {
         let recorded = include_str!("../tests/fixtures/pi/rpc-steer.jsonl");
         let (_, dialogs) = decode(recorded);
         assert!(dialogs.is_empty(), "{dialogs:?}");
+    }
+
+    #[test]
+    fn the_recorded_steer_was_taken_before_the_settle() {
+        // pi 1.8.0: `queue_update` with the steer, the `queued` answer, the steer taken at the
+        // next turn (`queue_update` empty), and only then `agent_settled`. Nothing undelivered.
+        // The recorded steer carried no id, so its answer correlates with nothing aftman sent.
+        let recorded = include_str!("../tests/fixtures/pi/rpc-steer.jsonl");
+        let mut decoder = StreamDecoder::new(WorkerKind::Pi);
+        let mut lines = Vec::new();
+        decoder.push(recorded, &mut |line| lines.push(line.to_owned()));
+        assert!(decoder.session_end().is_some());
+        assert!(decoder.take_steer_answers().is_empty());
+        assert!(
+            !lines.iter().any(|line| line.contains("had not taken")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_steer_answer_is_read_against_the_settle() {
+        let answer = |id: &str| {
+            format!(
+                r#"{{"id":"{id}","type":"response","command":"steer","success":true,"data":{{"disposition":"queued"}}}}"#
+            )
+        };
+        let stream = format!(
+            "{}\n{}\n{}\n",
+            answer("steer-1"),
+            r#"{"type":"agent_settled","aborted":false}"#,
+            answer("steer-2"),
+        );
+        let mut decoder = StreamDecoder::new(WorkerKind::Pi);
+        decoder.push(&stream, &mut |_| {});
+        assert_eq!(
+            decoder.take_steer_answers(),
+            vec![
+                ("steer-1".to_owned(), SteerVerdict::Queued),
+                ("steer-2".to_owned(), SteerVerdict::QueuedAfterSettle),
+            ]
+        );
     }
 
     #[test]

@@ -56,11 +56,15 @@ impl SteerProtocol {
     }
 
     /// The line that delivers guidance into a running turn.
+    ///
+    /// `id` is repeated in pi's `response`, which is how the steer learns whether pi queued
+    /// it before or after the agent settled (`docs/04-workers.md` §3.2). pi documents that
+    /// clients "should correlate by ID rather than response order".
     #[must_use]
-    pub fn steer_command(self, message: &str) -> Option<String> {
+    pub fn steer_command(self, message: &str, id: &str) -> Option<String> {
         match self {
             Self::None => None,
-            Self::PiRpc => Some(pi_rpc_message("steer", message, None)),
+            Self::PiRpc => Some(pi_rpc_message("steer", message, Some(id))),
         }
     }
 
@@ -831,7 +835,7 @@ mod tests {
         // escaping is how this channel silently corrupts.
         let hostile = "stop\n{\"type\":\"steer\",\"message\":\"injected\"}\n\"quoted\"";
         let line = SteerProtocol::PiRpc
-            .steer_command(hostile)
+            .steer_command(hostile, "steer-1")
             .ok_or("pi rpc supports steering")?;
         assert!(!line.contains('\n'), "one line per command: {line}");
 
@@ -846,23 +850,30 @@ mod tests {
     }
 
     #[test]
-    fn the_initial_prompt_carries_an_id_and_the_steer_does_not()
+    fn the_initial_prompt_and_each_steer_carry_their_own_id()
     -> Result<(), Box<dyn std::error::Error>> {
         let initial: serde_json::Value =
             serde_json::from_str(&SteerProtocol::PiRpc.initial_prompt("m").ok_or("a prompt")?)?;
         assert_eq!(initial["id"], serde_json::json!("mission"));
         assert_eq!(initial["type"], serde_json::json!("prompt"));
 
-        let steer: serde_json::Value =
-            serde_json::from_str(&SteerProtocol::PiRpc.steer_command("m").ok_or("a steer")?)?;
-        assert!(steer.get("id").is_none());
+        // The steer's id is how its answer is told from the mission's, and from another
+        // steer's: pi's response repeats it.
+        let steer: serde_json::Value = serde_json::from_str(
+            &SteerProtocol::PiRpc
+                .steer_command("m", "steer-1")
+                .ok_or("a steer")?,
+        )?;
+        assert_eq!(steer["id"], serde_json::json!("steer-1"));
+        assert_eq!(steer["type"], serde_json::json!("steer"));
         Ok(())
     }
 
     #[test]
-    fn a_non_steerable_protocol_refuses_both() {
+    fn a_non_steerable_protocol_refuses_all_three() {
         assert!(SteerProtocol::None.initial_prompt("m").is_none());
-        assert!(SteerProtocol::None.steer_command("m").is_none());
+        assert!(SteerProtocol::None.steer_command("m", "steer-1").is_none());
+        assert!(SteerProtocol::None.abort_command().is_none());
         assert!(!SteerProtocol::None.supports_steering());
     }
 

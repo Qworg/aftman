@@ -1316,8 +1316,9 @@ idle_poll_interval_ms = 30000
 skip_unchanged_assessments = true
 
 [workers]
-default = "pi"
-terminate_grace_ms = 5000
+resume_on_retry = false     # read (M8); docs/04-workers.md §2.1
+# default = "pi"            # design: refused until built
+# terminate_grace_ms = 5000 # design: refused until built
 
 [ensemble]
 enabled = false             # see docs/06-ensemble.md; false ⇒ exact upstream thresholds
@@ -1367,11 +1368,14 @@ upstream names for compatibility: `TYPESAFE_API_KEY`, `TYPESAFE_BASE_URL`.
 
 Config is parsed with `deny_unknown_fields` so a typo is an error, not a silent default.
 
-**Status (M5): two tables of the file above are read; the rest is design.** `config.toml`
-(`$XDG_CONFIG_HOME/aftman/config.toml`, else `~/.config/aftman/config.toml`) is read by two
-loaders, each with `deny_unknown_fields`, each accepting the other's table unread and refusing any
-other: the web surface reads `[web]` at `aftman serve`; the run factory reads `[ensemble]` at every
-run start (`EnsembleSettings::from_config_toml`, validated by `EnsembleSettings::validate()`; a
+**Status (M8): three tables of the file above are read; the rest is design.** `config.toml`
+(`$XDG_CONFIG_HOME/aftman/config.toml`, else `~/.config/aftman/config.toml`) is read by three
+loaders, each with `deny_unknown_fields` on its own table. The web surface reads `[web]` at
+`aftman serve`. The run factory reads `[workers]` at every run start (`factory::load_workers_from`),
+of which only `resume_on_retry` is built: the other keys sketched above (`default`,
+`terminate_grace_ms`) and in doc 04 §8 are refused as unknown until they are. The web and ensemble
+loaders accept the other two tables unread and refuse any other table. The run factory reads
+`[ensemble]` at every run start (`EnsembleSettings::from_config_toml`, validated by `EnsembleSettings::validate()`; a
 typo, an out-of-range value, or `[ensemble.judge]` before S3 is a fatal `invalid_config` that names
 the key). `aftman run --ensemble` (the protocol's `ensemble: true`) can only set
 `ensemble.enabled = true`; every other key comes from the table, and the combination is validated
@@ -1380,8 +1384,9 @@ before: CLI flags and their environment variables (`AFTMAN_DATA_DIR`, `AFTMAN_SO
 credentials `TYPESAFE_*`), the bundled responsibility definitions and evidence plan (TOML, parsed
 with `deny_unknown_fields`), and compiled defaults for the remaining sections: `[obs]` is
 `ObsCaps::default()`, `[runtime]` is `RunConfig::default()`, `[jev.budget]` is the budget module's
-constants. `[jev]`, `[jev.budget]`, `[obs]`, `[runtime]`, `[workers]` and `[herdr]` are **designed
-but not yet read**, and are refused if present rather than silently ignored.
+constants. `[jev]`, `[jev.budget]`, `[obs]`, `[runtime]` and `[herdr]`, and every `[workers]` key
+but `resume_on_retry`, are **designed but not yet read**, and are refused if present rather than
+silently ignored. `aftman doctor` prints `[workers] resume_on_retry` under `retries`.
 
 ## 13. Logging and observability
 

@@ -10,9 +10,10 @@
 //! - **Bounded output.** A worker that prints ten gigabytes must not be able to grow
 //!   the supervisor's footprint, so reads are capped and evicted through
 //!   [`BoundedLog`].
-//! - **Interrupt before kill.** `SIGINT` first, then a bounded grace period, then
-//!   `SIGKILL` to the group. A coding agent that is mid-edit deserves the chance to
-//!   finish the write it started.
+//! - **Interrupt before kill.** `SIGINT` first (for a `pi --mode rpc` session stopped for a
+//!   timeout or a cancellation, its own `abort` and a closed input instead), then a bounded
+//!   grace period, then `SIGKILL` to the group. A coding agent that is mid-edit deserves the
+//!   chance to finish the write it started.
 //! - **A scrubbed environment.** Built through
 //!   [`worker_environment`](crate::worker_environment), never inherited raw.
 //!
@@ -120,6 +121,9 @@ pub struct SubprocessWorker {
     /// Only ever held for a check and a system call, never across an `await`.
     signal_lock: Mutex<()>,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
+    /// Why the live group was asked to stop, if it was: a session that ends cleanly because
+    /// it was aborted (`docs/04-workers.md` §3.2) has been terminated, not completed.
+    terminating: Mutex<Option<(i32, TerminateReason)>>,
 }
 
 /// A mission file that is removed when this goes out of scope: when the worker ends by any
@@ -172,6 +176,7 @@ impl SubprocessWorker {
             pgid: std::sync::atomic::AtomicI32::new(0),
             signal_lock: Mutex::new(()),
             stdin: tokio::sync::Mutex::new(None),
+            terminating: Mutex::new(None),
         }
     }
 
@@ -194,6 +199,7 @@ impl SubprocessWorker {
             pgid: std::sync::atomic::AtomicI32::new(0),
             signal_lock: Mutex::new(()),
             stdin: tokio::sync::Mutex::new(None),
+            terminating: Mutex::new(None),
         }
     }
 
@@ -243,6 +249,29 @@ impl SubprocessWorker {
             SpecSource::Fixed(spec) => Some(spec),
             SpecSource::Backend { .. } => None,
         }
+    }
+
+    /// How this worker's input channel speaks, if it has one.
+    fn protocol(&self) -> SteerProtocol {
+        match &self.source {
+            SpecSource::Fixed(spec) => spec.steer,
+            SpecSource::Backend { options, .. } => {
+                if supports_steering(self.kind, options) {
+                    SteerProtocol::PiRpc
+                } else {
+                    SteerProtocol::None
+                }
+            }
+        }
+    }
+
+    /// Why the group `pgid` was asked to stop, if it was.
+    fn termination_of(&self, pgid: i32) -> Option<TerminateReason> {
+        self.terminating
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .filter(|(stopping, _)| *stopping == pgid)
+            .map(|(_, reason)| reason)
     }
 
     fn current_pgid(&self) -> i32 {
@@ -401,18 +430,50 @@ impl SubprocessWorker {
     }
 
     /// Interrupt the group and, if it does not go quietly, kill it.
-    async fn stop_group(&self, pgid: i32) {
+    ///
+    /// The interrupt is `SIGINT`, except for a session with an input channel stopped for a
+    /// timeout or a cancellation: that session is sent `abort` and its input is closed, which
+    /// is pi's own way to stop the turn and then shut down (`docs/04-workers.md` §3.2). A
+    /// signal is what the agent would get from a terminal; `abort` is what it documents for a
+    /// client. If the abort cannot be written (the input is already closed), the interrupt is
+    /// `SIGINT` after all. Either way the kill follows `terminate_grace` later.
+    async fn stop_group(&self, pgid: i32, reason: TerminateReason) {
         if pgid == 0 {
             return;
         }
-        tracing::debug!(pgid, "interrupting the worker process group");
-        self.signal_live(pgid, Signal::SIGINT);
+        if self.abort_session(reason).await {
+            tracing::debug!(pgid, ?reason, "aborted the worker's session");
+        } else {
+            tracing::debug!(pgid, "interrupting the worker process group");
+            self.signal_live(pgid, Signal::SIGINT);
+        }
         tokio::time::sleep(self.terminate_grace).await;
         // Followed by a kill unless `run` has retired the group meanwhile — then the worker
         // exited on the interrupt, its group was killed before the reap, and the id may
         // already belong to someone else.
         tracing::debug!(pgid, "killing the worker process group");
         self.signal_live(pgid, Signal::SIGKILL);
+    }
+
+    /// Send `abort` and close the input, when `reason` calls for it and the session has an
+    /// input channel. `true` if the abort was written.
+    async fn abort_session(&self, reason: TerminateReason) -> bool {
+        if !matches!(
+            reason,
+            TerminateReason::Timeout | TerminateReason::Cancelled
+        ) {
+            return false;
+        }
+        let Some(abort) = self.protocol().abort_command() else {
+            return false;
+        };
+        if self.write_stdin(&abort).await.is_err() {
+            return false;
+        }
+        // The abort first, then the close: pi reads its input in order, so the turn is
+        // stopped before the shutdown that the close requests waits for it.
+        self.close_stdin().await;
+        true
     }
 
     /// Close the worker's input: for a `pi --mode rpc` session, the request to shut down.
@@ -707,7 +768,7 @@ impl Worker for SubprocessWorker {
             }
             Err(_elapsed) => {
                 // Timed out: interrupt, then kill the group.
-                self.stop_group(pgid).await;
+                self.stop_group(pgid, TerminateReason::Timeout).await;
                 self.retire(pgid);
                 let _ = child.wait().await;
                 WorkerOutcome::TimedOut
@@ -744,6 +805,14 @@ impl Worker for SubprocessWorker {
             },
             (outcome, _) => outcome,
         };
+        // A worker asked to stop that then ended by itself — an aborted session closes cleanly
+        // and exits 0 — was terminated, whatever its exit status says.
+        let outcome = match (outcome, self.termination_of(pgid)) {
+            (WorkerOutcome::Completed | WorkerOutcome::Failed { .. }, Some(reason)) => {
+                WorkerOutcome::Terminated { reason }
+            }
+            (outcome, _) => outcome,
+        };
         guard.armed = false;
         self.clear_live(pgid);
         if let Some(ledger) = &ctx.ledger {
@@ -754,16 +823,7 @@ impl Worker for SubprocessWorker {
     }
 
     async fn steer(&self, message: &str) -> Result<SteerOutcome, WorkerError> {
-        let protocol = match &self.source {
-            SpecSource::Fixed(spec) => spec.steer,
-            SpecSource::Backend { options, .. } => {
-                if supports_steering(self.kind, options) {
-                    SteerProtocol::PiRpc
-                } else {
-                    SteerProtocol::None
-                }
-            }
-        };
+        let protocol = self.protocol();
         let Some(line) = protocol.steer_command(message) else {
             return Ok(SteerOutcome::Unsupported);
         };
@@ -803,9 +863,19 @@ impl Worker for SubprocessWorker {
             return Ok(());
         }
         tracing::debug!(pgid, ?reason, "terminating the worker process group");
+        {
+            let mut terminating = self
+                .terminating
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // The first reason stands: a re-issued terminate does not rename the stop.
+            if terminating.is_none_or(|(stopping, _)| stopping != pgid) {
+                *terminating = Some((pgid, reason));
+            }
+        }
         // `run` observes the process exit and returns; this call does not need to wait
         // for it, which is what lets a termination interrupt a running worker.
-        self.stop_group(pgid).await;
+        self.stop_group(pgid, reason).await;
         Ok(())
     }
 }
@@ -960,13 +1030,21 @@ mod tests {
     async fn an_rpc_session_is_not_closed_at_agent_end() -> TestResult {
         // pi documents that a retry, compaction, a steer or follow-up work can follow
         // `agent_end`. Closing the input there would cut that work off.
-        let worker = SubprocessWorker::new(
-            WorkerKind::Pi,
-            rpc_session(&[r#"{"type":"agent_start"}"#, r#"{"type":"agent_end"}"#]),
-        );
+        // The timeout itself aborts the session and closes its input, so the stand-in says
+        // whether the close it saw came after an `abort`.
+        let mut session = spec(concat!(
+            "read -r prompt; printf '%s\\n' '{\"type\":\"agent_start\"}' '{\"type\":\"agent_end\"}'; ",
+            "last=; while read -r line; do last=$line; done; ",
+            "case \"$last\" in *abort*) echo 'closed after abort' >&2;; ",
+            "*) echo 'input closed' >&2;; esac"
+        ));
+        session.steer = SteerProtocol::PiRpc;
+        let worker = SubprocessWorker::new(WorkerKind::Pi, session)
+            .with_terminate_grace(Duration::from_millis(500));
         let (outcome, text) = drive(&worker, ctx(fresh_log(), Duration::from_secs(1))).await?;
         assert_eq!(outcome, WorkerOutcome::TimedOut, "{text}");
         assert!(!text.contains("input closed"), "{text}");
+        assert!(text.contains("closed after abort"), "{text}");
         Ok(())
     }
 
@@ -1326,6 +1404,91 @@ mod tests {
 
         let outcome = handle.await??;
         assert!(!outcome.is_success(), "{outcome:?}");
+        Ok(())
+    }
+
+    /// A stand-in for `pi --mode rpc` that answers `abort` the way pi documents: the turn
+    /// stops, `agent_settled` says it was aborted, and the session ends when its input closes.
+    /// A `SIGINT` kills it before it can say "got abort".
+    fn abortable_session() -> CommandSpec {
+        let mut spec = spec(concat!(
+            "read -r prompt; printf '%s\\n' '{\"type\":\"agent_start\"}'; ",
+            "while read -r line; do case \"$line\" in *'\"abort\"'*) echo 'got abort' >&2; ",
+            "printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":true}';; esac; done; ",
+            "echo 'input closed' >&2"
+        ));
+        spec.steer = SteerProtocol::PiRpc;
+        spec
+    }
+
+    /// Wait until `worker` has a live group and its stream has been read.
+    async fn until_running(worker: &SubprocessWorker) {
+        for _ in 0..200 {
+            if worker.current_pgid() != 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The prompt has been written by the time `run` waits; give the script a moment to
+        // reach its read loop.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_rpc_session_aborts_it_before_any_signal() -> TestResult {
+        // docs/04-workers.md §3.2: `terminate` sends `abort` for a timeout or a cancellation.
+        // The code sent SIGINT to the group instead, which an RPC client is not documented to
+        // send, and which ended the session before it could stop its turn.
+        let worker = Arc::new(SubprocessWorker::new(WorkerKind::Pi, abortable_session()));
+        let context = ctx(fresh_log(), Duration::from_secs(30));
+        let log = Arc::clone(&context.output);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let running = {
+            let worker = Arc::clone(&worker);
+            tokio::spawn(async move { worker.run(context, WorkerEventSink::new(tx)).await })
+        };
+        until_running(&worker).await;
+        let started = tokio::time::Instant::now();
+        let stopping = {
+            let worker = Arc::clone(&worker);
+            tokio::spawn(async move { worker.terminate(TerminateReason::Cancelled).await })
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(10), running).await???;
+        let text = log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tail(64 * 1024)
+            .to_owned();
+        assert!(text.contains("got abort"), "{text}");
+        assert!(text.contains("input closed"), "{text}");
+        assert!(
+            started.elapsed() < DEFAULT_TERMINATE_GRACE,
+            "the session ended on the abort, not on the kill: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            outcome,
+            WorkerOutcome::Terminated {
+                reason: TerminateReason::Cancelled
+            },
+            "a session that closed cleanly because it was aborted was terminated: {text}"
+        );
+        stopping.await??;
+        // Terminating it again is still not an error.
+        worker.terminate(TerminateReason::Cancelled).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_rpc_session_that_times_out_is_aborted_too() -> TestResult {
+        let worker = SubprocessWorker::new(WorkerKind::Pi, abortable_session());
+        let started = tokio::time::Instant::now();
+        let (outcome, text) =
+            drive_quiet(&worker, ctx(fresh_log(), Duration::from_millis(400))).await?;
+        assert_eq!(outcome, WorkerOutcome::TimedOut, "{text}");
+        assert!(text.contains("got abort"), "{text}");
+        assert!(text.contains("input closed"), "{text}");
+        assert!(started.elapsed() < Duration::from_secs(10), "{text}");
         Ok(())
     }
 

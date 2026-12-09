@@ -144,8 +144,14 @@ session settled is `Rejected` ("the agent has settled"), not `Unsupported` — t
 steerable. Before
 this, nothing closed stdin and an RPC run could end only at `worker_timeout` or by a policy stop.
 
-`abort` is used for `TerminateReason::Timeout | Cancelled`; `terminate()` sends `abort`, waits
-`terminate_grace`, then kills the process group.
+`abort` is used for `TerminateReason::Timeout | Cancelled` (a `terminate` for either, and the
+worker's own `worker_timeout`): the worker writes `{"type":"abort"}`, then closes stdin, waits
+`terminate_grace`, then kills the process group. pi reads its input in order, so the turn is
+stopped first and the shutdown the close requests does not wait for it; nothing is signalled
+before the kill. If the abort cannot be written — the input is already closed, the session is
+shutting down — the interrupt is `SIGINT`, as for every other backend. `Stopped` and
+`Superseded` keep `SIGINT`. A session that then exits cleanly is recorded `Terminated` with the
+reason, not `Completed`: it ended because it was aborted.
 
 ### 3.3 Mission construction
 
@@ -502,6 +508,10 @@ Identical for every backend:
 ```text
 interrupt → wait terminate_grace (5s) → kill process group
 ```
+
+The interrupt is `SIGINT` to the group, except for a `pi --mode rpc` session stopped for a
+timeout or a cancellation, whose interrupt is its own `abort` command followed by closing its
+input (§3.2). The grace and the kill are the same.
 
 - Unix: children are started with `process_group(0)`, so `kill(-pgid, SIGKILL)` reaches the whole
   tree. This matters: coding agents spawn shells, test runners, and language servers.

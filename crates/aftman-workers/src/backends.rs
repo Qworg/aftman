@@ -63,6 +63,16 @@ impl SteerProtocol {
             Self::PiRpc => Some(pi_rpc_message("steer", message, None)),
         }
     }
+
+    /// The line that stops the current turn: pi's `abort`, which "aborts the current
+    /// operation and waits for the session to become idle". `None` without an input channel.
+    #[must_use]
+    pub fn abort_command(self) -> Option<String> {
+        match self {
+            Self::None => None,
+            Self::PiRpc => Some(r#"{"type":"abort"}"#.to_owned()),
+        }
+    }
 }
 
 /// Build one pi RPC JSONL command.

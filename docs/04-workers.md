@@ -89,8 +89,16 @@ pi --print --mode json --no-session -- <mission>
   rather than the envelopes; it does **not** treat any field as trusted evidence. See §7.
 - `pi` reports usage on each assistant `message_end`, **per model request**, not as a running
   total (the recorded 1.8.0 run's two requests: 18 538 then 196 input tokens), so the run's
-  tokens and cost are the sum over its messages. `claude` and `agy` report a run total on their
-  `result`, which is taken as it is.
+  tokens and cost are the sum over its messages. `claude` and `agy` put a total on their
+  `result`, but **not always the run's**: after a resume it is the session's. Recorded on
+  agy 1.5.25, `result.usage` is the conversation's total (a resumed run's result said 14 847
+  input tokens: the first run's 12 514 plus its own 2 333), so agy's run usage is the sum of its
+  finished steps' `usage`, which equals `result.usage` on a first turn; `result.usage` is used
+  only when no step reported any and `num_turns` is at most 1. Recorded on claude 2.1.340,
+  `result.usage` tokens are the run's but `total_cost_usd` is the session's, so the cost is the
+  sum of `model_usage_since_last_result[*].costUSD` (the first run's cost plus the resumed run's
+  is the total exactly); a claude without that field (2.1.293) gives only `total_cost_usd`,
+  which is the run's on a first run and the session's after a resume.
 - The three structured backends agree on almost nothing. `pi` and `claude` envelope events under
   `type`; **`agy` uses `event`**. A decoder that assumed one key produces an empty activity
   summary for the other and reports a busy worker as quiet — a failure that looks like good news,

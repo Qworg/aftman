@@ -91,6 +91,9 @@ pub struct StreamDecoder {
     activity: StreamActivity,
     /// The agent said it has no more work: see [`StreamDecoder::session_end`].
     end: Option<SessionEnd>,
+    /// `agy` reported usage on a finished step, so its run's usage is the steps' sum and its
+    /// `result.usage` (the conversation's) is not used.
+    agy_steps_reported_usage: bool,
 }
 
 impl std::fmt::Debug for StreamDecoder {
@@ -112,6 +115,7 @@ impl StreamDecoder {
             prose: String::new(),
             activity: StreamActivity::default(),
             end: None,
+            agy_steps_reported_usage: false,
         }
     }
 
@@ -339,30 +343,17 @@ impl StreamDecoder {
         // total: the recorded 1.8.0 run's two requests took 18 538 and then 196 input tokens.
         // The run's usage is therefore the sum. (An earlier reading took the last message's
         // figures as the run's, which reported a fraction of the input and of the cost.)
-        fn add<T: std::ops::Add<Output = T>>(held: Option<T>, more: Option<T>) -> Option<T> {
-            match (held, more) {
-                (Some(held), Some(more)) => Some(held + more),
-                (held, more) => held.or(more),
-            }
-        }
-        let held = self.activity.usage.unwrap_or_default();
-        self.activity.usage = Some(StreamUsage {
-            input_tokens: add(
-                held.input_tokens,
-                usage.get("input").and_then(Value::as_u64),
-            ),
-            output_tokens: add(
-                held.output_tokens,
-                usage.get("output").and_then(Value::as_u64),
-            ),
-            cost_usd: add(
-                held.cost_usd,
-                usage
+        self.activity.usage = Some(accumulate(
+            self.activity.usage,
+            StreamUsage {
+                input_tokens: usage.get("input").and_then(Value::as_u64),
+                output_tokens: usage.get("output").and_then(Value::as_u64),
+                cost_usd: usage
                     .get("cost")
                     .and_then(|cost| cost.get("total"))
                     .and_then(Value::as_f64),
-            ),
-        });
+            },
+        ));
     }
 
     /// `agy --output-format stream-json`: `step_update` with a state, plus `result`.
@@ -399,6 +390,23 @@ impl StreamDecoder {
                         }
                     }
                     _ => {
+                        // A finished model step reports that step's usage. Their sum is this
+                        // run's usage; `result.usage` is the conversation's (below).
+                        if state == "DONE"
+                            && let Some(usage) = step.get("usage")
+                        {
+                            self.agy_steps_reported_usage = true;
+                            self.activity.usage = Some(accumulate(
+                                self.activity.usage,
+                                StreamUsage {
+                                    input_tokens: usage.get("input_tokens").and_then(Value::as_u64),
+                                    output_tokens: usage
+                                        .get("output_tokens")
+                                        .and_then(Value::as_u64),
+                                    cost_usd: None,
+                                },
+                            ));
+                        }
                         // `ACTIVE` carries a delta; `DONE` repeats the whole text, so
                         // only the delta is appended or the assistant would be doubled.
                         if state == "ACTIVE"
@@ -448,7 +456,19 @@ impl StreamDecoder {
                         self.append_assistant(response, emit);
                     }
                 }
-                if let Some(usage) = result.get("usage") {
+                // `result.usage` is the *conversation's* total, not this run's: recorded on
+                // agy 1.5.25, a resumed run's result said 14 847 input tokens, the first run's
+                // 12 514 plus its own 2 333. The run's own usage is its steps' sum (above). Only
+                // when no step reported any, and this is the conversation's first turn — so
+                // the conversation's total is the run's — is the result's figure the run's.
+                let first_turn = result
+                    .get("num_turns")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|turns| turns <= 1);
+                if !self.agy_steps_reported_usage
+                    && first_turn
+                    && let Some(usage) = result.get("usage")
+                {
                     self.activity.usage = Some(StreamUsage {
                         input_tokens: usage.get("input_tokens").and_then(Value::as_u64),
                         output_tokens: usage.get("output_tokens").and_then(Value::as_u64),
@@ -561,10 +581,25 @@ impl StreamDecoder {
                 self.activity.terminal_status = Some(status.to_owned());
                 self.note_session_id(event.get("session_id"));
                 if let Some(usage) = event.get("usage") {
+                    // `usage` counts this run's tokens, but `total_cost_usd` is the session's:
+                    // recorded on claude 2.1.340, a resumed run's total was the first run's cost
+                    // plus `model_usage_since_last_result`'s exactly. That field is this run's
+                    // cost, per model; a claude without it (2.1.293) reports only the total,
+                    // which is the run's unless the run resumed a session.
+                    let since_last = event
+                        .get("model_usage_since_last_result")
+                        .and_then(Value::as_object)
+                        .map(|models| {
+                            models
+                                .values()
+                                .filter_map(|model| model.get("costUSD").and_then(Value::as_f64))
+                                .sum::<f64>()
+                        });
                     self.activity.usage = Some(StreamUsage {
                         input_tokens: usage.get("input_tokens").and_then(Value::as_u64),
                         output_tokens: usage.get("output_tokens").and_then(Value::as_u64),
-                        cost_usd: event.get("total_cost_usd").and_then(Value::as_f64),
+                        cost_usd: since_last
+                            .or_else(|| event.get("total_cost_usd").and_then(Value::as_f64)),
                     });
                 }
                 let result = event.get("result").and_then(Value::as_str);
@@ -648,6 +683,23 @@ impl StreamDecoder {
             self.activity.assistant_text.truncate(end);
             self.activity.assistant_text_truncated = true;
         }
+    }
+}
+
+/// Add one report's usage to what is held, field by field; a field neither reports stays
+/// unknown.
+fn accumulate(held: Option<StreamUsage>, more: StreamUsage) -> StreamUsage {
+    fn add<T: std::ops::Add<Output = T>>(held: Option<T>, more: Option<T>) -> Option<T> {
+        match (held, more) {
+            (Some(held), Some(more)) => Some(held + more),
+            (held, more) => held.or(more),
+        }
+    }
+    let held = held.unwrap_or_default();
+    StreamUsage {
+        input_tokens: add(held.input_tokens, more.input_tokens),
+        output_tokens: add(held.output_tokens, more.output_tokens),
+        cost_usd: add(held.cost_usd, more.cost_usd),
     }
 }
 
@@ -834,6 +886,42 @@ mod tests {
         assert!(lines.iter().any(|l| l == "▸ write"), "{lines:?}");
         assert!(lines.iter().any(|l| l == "done"), "{lines:?}");
         assert_readable(&lines);
+        Ok(())
+    }
+
+    #[test]
+    fn a_resumed_run_reports_its_own_usage_not_the_conversation_s() -> TestResult {
+        // agy's `result.usage` is the conversation's total: the resumed run's result says
+        // 14 847 input tokens, which is the first run's 12 514 plus its own 2 333. The run's own
+        // is the sum of its steps' usage, which matches `result.usage` on a first turn.
+        for (text, input, output) in [
+            (AGY, 11_829 + 12_134, 120 + 28),
+            (AGY_FIRST, 12_514, 330),
+            (AGY_RESUMED, 2_333, 47),
+        ] {
+            let (_, activity) = decode_all(WorkerKind::Agy, text);
+            let usage = activity.usage.ok_or("agy reports usage")?;
+            assert_eq!(usage.input_tokens, Some(input));
+            assert_eq!(usage.output_tokens, Some(output));
+        }
+
+        // claude's `total_cost_usd` is the session's; `model_usage_since_last_result` is this
+        // run's (the first run's cost plus it is the total exactly). Its `usage` tokens are
+        // already this run's.
+        let (_, activity) = decode_all(WorkerKind::Claude, CLAUDE_RESUMED);
+        let usage = activity.usage.ok_or("claude reports usage")?;
+        assert_eq!(usage.input_tokens, Some(2));
+        assert_eq!(usage.output_tokens, Some(5));
+        let cost = usage.cost_usd.ok_or("claude reports a cost")?;
+        assert!((cost - 0.000_353_42).abs() < 1e-12, "{cost}");
+        let (_, activity) = decode_all(WorkerKind::Claude, CLAUDE_FIRST);
+        let cost = activity.usage.and_then(|u| u.cost_usd).ok_or("a cost")?;
+        assert!((cost - 0.003_264_92).abs() < 1e-12, "{cost}");
+        // A claude that predates the per-run field reports its total, which on a first run is
+        // the run's.
+        let (_, activity) = decode_all(WorkerKind::Claude, CLAUDE);
+        let cost = activity.usage.and_then(|u| u.cost_usd).ok_or("a cost")?;
+        assert!((cost - 0.099_024).abs() < 1e-12, "{cost}");
         Ok(())
     }
 

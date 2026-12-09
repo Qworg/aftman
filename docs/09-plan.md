@@ -587,7 +587,8 @@ work that turns "the command line launches" into "the output is understood":
 | Work | Crate |
 | --- | --- |
 | Record real CLI output for each backend into `tests/fixtures/`; parse the recording, not a guess | `aftman-workers` |
-| ~~First recordings: `pi/one-shot`, `agy/print`, `claude/print`~~ — **done**, with the decoder wired into the stdout pipe; a *failed* run per backend and a `pi --mode rpc` session remain | `aftman-workers` |
+| ~~First recordings: `pi/one-shot`, `agy/print`, `claude/print`~~ — **done**, with the decoder wired into the stdout pipe | `aftman-workers` |
+| ~~A *failed* run per backend, and a `pi --mode rpc` session~~ — **recorded 2026-12-08** (pi 1.8.0, agy 1.5.25, claude 2.1.340), with resumed sessions for `agy` and `claude`, and parsed by the decoder tests (doc 04 §12). `--steer` stays gated by the per-machine probe | `aftman-workers` |
 | `agy` hardening: `--print-timeout`, stream-json event coverage | `aftman-workers` |
 | `claude` hardening: stream-json schema, `--json-schema` verifier output, `--resume` continuity | `aftman-workers` |
 | Verifier mission for all three, using `--json-schema` → `EvidenceResult` | `aftman-workers` |

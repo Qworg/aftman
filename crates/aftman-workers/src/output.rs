@@ -550,6 +550,35 @@ mod tests {
     /// The recorded `claude -p --output-format stream-json` run.
     const CLAUDE: &str = include_str!("../tests/fixtures/claude/print.jsonl");
 
+    // Recorded 2026-12-08 (pi 1.8.0, agy 1.5.25, claude 2.1.340); see
+    // `tests/fixtures/README.md` for the command and exit code of each.
+
+    /// `pi --print --mode json` on pi 1.8.0: one `write` call, then "done".
+    const PI_18: &str = include_str!("../tests/fixtures/pi/one-shot-1.8.jsonl");
+    /// `pi --mode rpc`: the mission's `prompt`, a `steer` sent during the first tool call,
+    /// and `agent_settled`. Carries `extension_ui_request` and `queue_update`.
+    const PI_RPC: &str = include_str!("../tests/fixtures/pi/rpc-steer.jsonl");
+    /// `pi` with no key for its provider: one `session` line, then exit 1.
+    const PI_NO_KEY: &str = include_str!("../tests/fixtures/pi/failed-no-api-key.jsonl");
+    const AGY_FIRST: &str = include_str!("../tests/fixtures/agy/session-first.jsonl");
+    const AGY_RESUMED: &str = include_str!("../tests/fixtures/agy/session-resumed.jsonl");
+    const CLAUDE_FIRST: &str = include_str!("../tests/fixtures/claude/session-first.jsonl");
+    const CLAUDE_RESUMED: &str = include_str!("../tests/fixtures/claude/session-resumed.jsonl");
+
+    /// No line of the readable log may carry a terminal escape or raw JSON envelope.
+    fn assert_readable(lines: &[String]) {
+        for line in lines {
+            assert!(
+                !line.contains('\u{1b}'),
+                "a raw escape reached the log: {line:?}"
+            );
+            assert!(
+                !line.contains("\"type\"") && !line.contains("\"event\""),
+                "raw JSON reached the log: {line:?}"
+            );
+        }
+    }
+
     // ---- pi ----------------------------------------------------------------
 
     #[test]
@@ -643,6 +672,89 @@ mod tests {
     }
 
     #[test]
+    fn pi_1_8_recorded_output_yields_prose_tools_and_usage() -> TestResult {
+        let (lines, activity) = decode_all(WorkerKind::Pi, PI_18);
+        assert_eq!(activity.assistant_text.trim(), "done");
+        assert_eq!(activity.tool_names(), vec!["write"]);
+        assert_eq!(activity.tool_calls(), 1);
+        assert_eq!(activity.failed_tools(), 0);
+        assert_eq!(activity.aborted, Some(false));
+        assert_eq!(activity.unparsed_lines, 0, "{activity:?}");
+        let usage = activity.usage.ok_or("pi reports usage")?;
+        assert!(usage.cost_usd.is_some(), "pi reports a cost");
+        assert!(lines.iter().any(|l| l == "▸ write"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "done"), "{lines:?}");
+        assert_readable(&lines);
+        Ok(())
+    }
+
+    #[test]
+    fn pi_rpc_recorded_session_settles_after_its_steer() -> TestResult {
+        let (lines, activity) = decode_all(WorkerKind::Pi, PI_RPC);
+        // Four tool calls: the slow one the steer arrived during, then the steered work.
+        assert_eq!(activity.tool_calls(), 4);
+        assert_eq!(activity.tool_names(), vec!["bash", "write"]);
+        assert_eq!(activity.failed_tools(), 0);
+        assert_eq!(activity.aborted, Some(false));
+        assert!(
+            activity.assistant_text.contains("epsilon"),
+            "the steered instruction was followed: {:?}",
+            activity.assistant_text
+        );
+        assert!(activity.usage.is_some());
+        // `extension_ui_request`, `queue_update` and the steer's `response` are a known
+        // envelope with a kind the decoder does not render: neither unparsed nor shown.
+        assert_eq!(activity.unparsed_lines, 0, "{activity:?}");
+        assert_readable(&lines);
+        assert!(
+            !lines.iter().any(|l| l.contains("LSP Inactive")),
+            "an extension's status text is not agent activity: {lines:?}"
+        );
+
+        let mut decoder = StreamDecoder::new(WorkerKind::Pi);
+        decoder.push(PI_RPC, &mut |_| {});
+        assert_eq!(decoder.session_end(), Some(&SessionEnd::Settled));
+        Ok(())
+    }
+
+    #[test]
+    fn pi_rpc_a_queued_steer_does_not_end_the_session() -> TestResult {
+        // The steer's answer is a `response` too. Only the answer to the mission's `prompt`
+        // may end a session; a decoder that ended it here would close stdin mid-mission.
+        let steer_at = PI_RPC
+            .lines()
+            .position(|l| l.contains("\"command\":\"steer\""))
+            .ok_or("the recording carries the steer's response")?;
+        let steer = PI_RPC.lines().nth(steer_at).ok_or("the line")?;
+        assert!(steer.contains("\"disposition\":\"queued\""), "{steer}");
+        let through_steer: String = PI_RPC
+            .lines()
+            .take(steer_at + 1)
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let mut decoder = StreamDecoder::new(WorkerKind::Pi);
+        let mut lines = Vec::new();
+        decoder.push(&through_steer, &mut |l| lines.push(l.to_owned()));
+        assert_eq!(decoder.session_end(), None);
+        assert_eq!(decoder.activity().unparsed_lines, 0);
+        assert_readable(&lines);
+        Ok(())
+    }
+
+    #[test]
+    fn pi_without_an_api_key_prints_only_its_session_header() {
+        // pi 1.8.0 writes the `session` line, then fails on stderr and exits 1. The stream is
+        // well-formed and says nothing, which is what the probe calls EMPTY.
+        let (lines, activity) = decode_all(WorkerKind::Pi, PI_NO_KEY);
+        assert!(lines.is_empty(), "{lines:?}");
+        assert_eq!(activity.lines, 1);
+        assert_eq!(activity.unparsed_lines, 0);
+        assert!(activity.looks_structured());
+        assert!(activity.produced_nothing());
+        assert_eq!(activity.terminal_status, None);
+    }
+
+    #[test]
     fn only_pi_ever_settles() {
         for (kind, text) in [(WorkerKind::Agy, AGY), (WorkerKind::Claude, CLAUDE)] {
             let mut decoder = StreamDecoder::new(kind);
@@ -683,7 +795,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn agy_recorded_sessions_yield_prose_tools_and_status() {
+        let (lines, activity) = decode_all(WorkerKind::Agy, AGY_FIRST);
+        assert_eq!(activity.assistant_text.trim(), "done");
+        assert_eq!(activity.tool_names(), vec!["write_file"]);
+        assert_eq!(activity.terminal_status.as_deref(), Some("SUCCESS"));
+        assert_eq!(activity.unparsed_lines, 0);
+        let usage = activity.usage.unwrap_or_default();
+        assert_eq!(usage.input_tokens, Some(12_514), "the result's run total");
+        assert_eq!(usage.output_tokens, Some(330));
+        assert_readable(&lines);
+
+        // The resumed turn remembered its word and made no tool call.
+        let (lines, activity) = decode_all(WorkerKind::Agy, AGY_RESUMED);
+        assert_eq!(activity.assistant_text.trim(), "beta");
+        assert_eq!(activity.tool_calls(), 0);
+        assert_eq!(activity.terminal_status.as_deref(), Some("SUCCESS"));
+        assert_eq!(activity.unparsed_lines, 0);
+        assert_readable(&lines);
+    }
+
     // ---- claude ------------------------------------------------------------
+
+    #[test]
+    fn claude_recorded_sessions_yield_prose_tools_and_cost() {
+        let (lines, activity) = decode_all(WorkerKind::Claude, CLAUDE_FIRST);
+        assert_eq!(activity.assistant_text.trim(), "done");
+        assert_eq!(activity.tool_names(), vec!["Bash"]);
+        assert_eq!(activity.failed_tools(), 0);
+        assert_eq!(activity.terminal_status.as_deref(), Some("success"));
+        assert!(activity.usage.and_then(|u| u.cost_usd).is_some());
+        assert_eq!(activity.unparsed_lines, 0);
+        assert_readable(&lines);
+
+        let (lines, activity) = decode_all(WorkerKind::Claude, CLAUDE_RESUMED);
+        assert_eq!(activity.assistant_text.trim(), "alpha");
+        assert_eq!(activity.tool_calls(), 0);
+        assert_eq!(activity.terminal_status.as_deref(), Some("success"));
+        assert_readable(&lines);
+    }
 
     #[test]
     fn claude_recorded_output_yields_prose_tools_and_cost() {

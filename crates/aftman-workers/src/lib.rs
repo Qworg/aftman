@@ -7,10 +7,10 @@
 //!
 //! | Backend | Steering | Verified against |
 //! | --- | --- | --- |
-//! | [`backends::pi_oneshot`] | no | pi 1.3.0 |
-//! | [`backends::pi_rpc`] | yes | unrecorded: gated behind `aftman doctor --probe-workers` |
-//! | [`backends::agy`] | no | agy 1.4.2 |
-//! | [`backends::claude`] | no | claude 2.1.299 |
+//! | [`backends::pi_oneshot`] | no | pi 1.3.0, 1.8.0 |
+//! | [`backends::pi_rpc`] | yes | pi 1.8.0; gated behind `aftman doctor --probe-workers` |
+//! | [`backends::agy`] | no | agy 1.4.2, 1.5.25 |
+//! | [`backends::claude`] | no | claude 2.1.299, 2.1.340 |
 //! | [`backends::generic`] | no | operator-supplied |
 //! | [`simulated::SimulatedWorker`] | yes (synthetic) | — |
 //!

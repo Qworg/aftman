@@ -1,0 +1,7 @@
+Warning: Extension package "/home/user/.pi/agent/npm/node_modules/pi-codebase-reader/package.json": Host-provided extension packages must be declared in peerDependencies with a "*" range, not dependencies: @sinclair/typebox. Installed copies can bypass the extension loader and create duplicate runtime modules.
+Warning: Model "gpt-9-nonexistent" not found for provider "openai". Using custom model id.
+No API key found for openai.
+
+Use /login to log into a provider via OAuth or API key. See:
+  /home/user/.local/share/fnm/node-versions/v24.12.0/installation/lib/node_modules/@earendil-works/pi-coding-agent/docs/providers.md
+  /home/user/.local/share/fnm/node-versions/v24.12.0/installation/lib/node_modules/@earendil-works/pi-coding-agent/docs/models.md

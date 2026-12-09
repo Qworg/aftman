@@ -23,9 +23,9 @@ pub trait Worker: Send + Sync {
 
 | Backend | Selection | Transport | Live steering | Non-interactive permissions | Verified against |
 | --- | --- | --- | --- | --- | --- |
-| `pi` | `--worker pi` | `pi --print --mode json` (one-shot) or `pi --mode rpc` (steerable) | **Yes** (RPC), gated behind `doctor --probe-workers` — see §12 | no sandbox flag — see §8.1 | pi 1.3.0 (one-shot); RPC unrecorded |
-| `agy` | `--worker agy` | `agy --print="…" --output-format stream-json` | No | `--sandbox` | agy 1.4.2 |
-| `claude` | `--worker claude` | `claude -p --output-format stream-json` | No (resume only) | `--permission-mode` / `--permission-prompts` | claude 2.1.299 |
+| `pi` | `--worker pi` | `pi --print --mode json` (one-shot) or `pi --mode rpc` (steerable) | **Yes** (RPC), gated behind `doctor --probe-workers` — see §12 | no sandbox flag — see §8.1 | pi 1.3.0 and 1.8.0 (one-shot); pi 1.8.0 (RPC, with a steer) |
+| `agy` | `--worker agy` | `agy --print="…" --output-format stream-json` | No | `--sandbox` | agy 1.4.2; agy 1.5.25 (failed runs, `--conversation` resume) |
+| `claude` | `--worker claude` | `claude -p --output-format stream-json` | No (resume only) | `--permission-mode` / `--permission-prompts` | claude 2.1.299; claude 2.1.340 (a failed run, `--resume`) |
 | `generic` | `--worker generic --cmd …` | operator-supplied argv template | No | operator's responsibility | — |
 | `herdr-pane` | `--worker herdr:pane` | drives a herdr pane + recognized agent | **Yes** (`agent prompt`) | inherits the pane's agent | herdr 0.8.2 |
 | `simulated` | tests / `aftman demo` | in-process | Yes (synthetic) | n/a | — |
@@ -34,8 +34,10 @@ pub trait Worker: Send + Sync {
 is a startup error with the exact binary name and an install hint, not a mid-run surprise.
 
 Versions verified on 2026-10-20 by `aftman doctor --probe-workers` and a supervised live run
-(`docs/live/2026-10-20/`), one-shot modes only. `pi --mode rpc` has no recording and is verified
-per machine by the probe instead (§12).
+(`docs/live/2026-10-20/`), one-shot modes only. The later versions are those of the recordings made
+on 2026-12-08 (`crates/aftman-workers/tests/fixtures/README.md`): a failed run per backend, a
+resumed session for `agy` and `claude`, and a `pi --mode rpc` session with a steer. `pi --mode rpc`
+is still verified per machine by the probe before `--steer` may use it (§12).
 `aftman doctor` re-checks every flag these backends pass against the installed CLI's `--help`,
 deriving the list from the argv the backend builds, so drift shows up before a run does.
 
@@ -99,8 +101,13 @@ pi --print --mode json --no-session -- <mission>
 pi --mode rpc --no-session
 ```
 
-**Gated** until `aftman doctor --probe-workers` has verified it on the machine: this shape has
-no recorded fixture yet (§12).
+**Gated** until `aftman doctor --probe-workers` has verified it on the machine (§12). The shape is
+recorded (`pi/rpc-steer.jsonl`, pi 1.8.0: the mission's `prompt`, a `steer` sent during the first
+tool call and answered `queued`, the steer delivered as a user message on the next turn, and
+`agent_settled`), and the decoder is tested on it; the probe is what checks the `pi` actually
+installed. The session also carries `extension_ui_request` (an extension's `setStatus` /
+`setWidget`, whose status text holds terminal colour codes) and `queue_update`; neither is agent
+activity, and neither is rendered or counted as unparsed.
 
 Long-lived; stdin is a JSONL command channel, stdout is JSONL responses and events. Verified
 commands relevant to supervision:
@@ -584,9 +591,17 @@ interrupt → wait terminate_grace (5s) → kill process group
    probe from the shell you start runs from: another shell whose `PATH` finds another `pi` is
    refused. The record is per state directory; a daemon with a different state directory than the
    shell that ran `doctor` will not see it, which `doctor` already reports.
-   *Recorded so far:* `pi/one-shot.jsonl` (with a tool call, and the `message_update` text-delta
-   shape that a hand-written input had got wrong), `agy/print.jsonl`, `claude/print.jsonl`. A
-   **failed** run per backend, and a `pi --mode rpc` session, are still unrecorded.
+   *Recorded so far* (provenance in `tests/fixtures/README.md`): `pi/one-shot.jsonl` (pi 1.3.0,
+   with a tool call, and the `message_update` text-delta shape that a hand-written input had got
+   wrong), `agy/print.jsonl`, `claude/print.jsonl`; and, on 2026-12-08, `pi/one-shot-1.8.jsonl`,
+   `pi/rpc-steer.jsonl` (a `pi --mode rpc` session with a steer), `claude/session-first.jsonl` /
+   `session-resumed.jsonl` and `agy/session-first.jsonl` / `session-resumed.jsonl` (a turn, then
+   its resume), and a **failed** run per backend: `claude/failed-bad-model.jsonl`,
+   `agy/failed-bad-model.jsonl`, `agy/failed-print-timeout.jsonl`, `pi/failed-no-api-key.jsonl`
+   (stdout holds only the session header; the reason is on stderr) and
+   `pi/failed-bad-model.stderr` (stdout empty). Not recorded: a `pi` turn that fails *inside* the
+   stream (an assistant message with `stopReason: "error"`, seen live as a 429), which the decoder
+   test builds from a recorded `message_end` and says so.
 7. Add the backend row to the matrix in §1 with the version you verified against.
 
 ## 13. What is deliberately not supported

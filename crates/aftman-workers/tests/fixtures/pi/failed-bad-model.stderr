@@ -1,0 +1,2 @@
+Warning: Extension package "/home/user/.pi/agent/npm/node_modules/pi-codebase-reader/package.json": Host-provided extension packages must be declared in peerDependencies with a "*" range, not dependencies: @sinclair/typebox. Installed copies can bypass the extension loader and create duplicate runtime modules.
+Error: Model "nonexistent/nomodel" not found. Use --list-models to see available models.

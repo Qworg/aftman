@@ -46,7 +46,6 @@ use crate::cli::{Cli, Command};
 ///
 /// Deliberately **not** `#[tokio::main]`: a detached daemon must call `setsid()`
 /// before any thread exists, so the runtime is built by hand after that step.
-#[must_use]
 pub fn main_entry() -> ExitCode {
     let cli = Cli::parse();
 

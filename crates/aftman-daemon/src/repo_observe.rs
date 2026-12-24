@@ -16,7 +16,7 @@
 //! diff-driver list on the [`gix::diff::blob::Platform`] (textconv and binary-to-text), and
 //! we never call `prepare_diff_command` or `prepare_binary_to_text_cmd`. `Mode::ToGit` makes
 //! `to_worktree()` false, so binary-to-text is unreachable even if a driver existed. Hooks
-//! and `core.fsmonitor` are simply not implemented by the crates used here.
+//! are not implemented by the crates used here, and gix's `fsmonitor` feature is not enabled.
 //!
 //! Everything runs on a blocking thread ([`crate::obs`] wraps it in `spawn_blocking`), under
 //! one deadline and an [`AtomicBool`] interrupt that the status walk polls. Files are read
@@ -26,6 +26,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -594,7 +595,6 @@ fn git_evidence(
     };
 
     let (full_diff, diff_stat) = diff_and_stat(
-        &repo,
         diff_platform,
         &objects,
         &collector,
@@ -694,7 +694,7 @@ fn walk_worktree(
 
     let mut collector = WalkCollector::with_limit(untracked_limit);
     let mut progress = gix::progress::Discard;
-    gix::status::plumbing::index_as_worktree_with_renames(
+    let outcome = gix::status::plumbing::index_as_worktree_with_renames(
         index,
         workdir,
         &mut collector,
@@ -729,6 +729,15 @@ fn walk_worktree(
         },
     )
     .map_err(|err| format!("could not walk the worktree status: {err}"))?;
+    // gix skips a directory it cannot read and only counts it. The worker owns these
+    // directories, so a skipped one could hold anything: a partial listing is refused.
+    let unread = outcome.dirwalk.map_or(0, |walk| walk.read_dir_errors);
+    if unread > 0 {
+        return Err(format!(
+            "could not walk the worktree status: {unread} director{} could not be read",
+            if unread == 1 { "y" } else { "ies" }
+        ));
+    }
     Ok(collector)
 }
 
@@ -745,7 +754,6 @@ struct StatLine {
 
 #[allow(clippy::too_many_arguments)]
 fn diff_and_stat(
-    repo: &gix::Repository,
     mut platform: gix::diff::blob::Platform,
     objects: &gix::OdbHandleArc,
     collector: &WalkCollector,
@@ -753,7 +761,6 @@ fn diff_and_stat(
     caps: ObsCaps,
     interrupt: &AtomicBool,
 ) -> Result<(String, String), String> {
-    let null = repo.object_hash().null();
     let mut diffs = String::new();
     // Keep rendering a little past the excerpt cap so `cap_text` reports truncation
     // accurately without walking an unbounded number of files.
@@ -779,7 +786,7 @@ fn diff_and_stat(
         platform.clear_resource_cache_keep_allocation();
         if platform
             .set_resource(
-                entry.old_id,
+                Some(entry.old_id),
                 old_kind,
                 relative,
                 ResourceKind::OldOrSource,
@@ -791,14 +798,14 @@ fn diff_and_stat(
             // status; its diff and stat are omitted rather than failing the whole cycle.
             continue;
         }
-        // Nothing to read on the new side: with no worktree root a null id is "missing"
+        // Nothing to read on the new side: with no worktree root and no id it is "missing"
         // without touching the path, so a directory, FIFO or device is never opened.
         let saved_root = platform.filter.roots.new_root.take();
         let new_set = match new_kind {
             Some(kind) => {
                 platform.filter.roots.new_root = saved_root;
                 platform.set_resource(
-                    null,
+                    None,
                     kind,
                     relative,
                     ResourceKind::NewOrDestination,
@@ -808,7 +815,7 @@ fn diff_and_stat(
             None => {
                 platform.filter.roots.new_root = None;
                 let result = platform.set_resource(
-                    null,
+                    None,
                     old_kind,
                     relative,
                     ResourceKind::NewOrDestination,
@@ -827,8 +834,8 @@ fn diff_and_stat(
             Err(_) => continue,
         };
         match prep.operation {
-            Operation::InternalDiff { algorithm } => {
-                let input = prep.interned_input();
+            Operation::InternalDiff { algorithm, change } => {
+                let input = change.patch_input();
                 let diff = Diff::compute(algorithm, &input);
                 let insertions = diff.count_additions();
                 let removals = diff.count_removals();
@@ -872,6 +879,8 @@ fn diff_and_stat(
                     mode_only: false,
                 });
             }
+            // Gone on both sides by the time it was read; nothing to show.
+            Operation::NeitherExists => continue,
             // `skip_internal_diff_if_external_is_configured` is false and we call no
             // external-diff API, so this cannot occur. Ignoring it cannot run anything.
             Operation::ExternalCommand { .. } => continue,
@@ -953,7 +962,7 @@ fn worktree_kind(path: &Path) -> Option<EntryKind> {
     if metadata.file_type().is_symlink() {
         Some(EntryKind::Link)
     } else if metadata.is_file() {
-        Some(if gix::fs::is_executable(&metadata) {
+        Some(if metadata.permissions().mode() & 0o111 != 0 {
             EntryKind::BlobExecutable
         } else {
             EntryKind::Blob
@@ -2273,6 +2282,32 @@ mod fingerprint_tests {
     // Verification of the fixes above (adversarial, with probes).
 
     #[test]
+    fn an_unreadable_directory_is_refused_rather_than_skipped() {
+        // gix skips a directory it cannot read and only counts it, so without the check in
+        // `walk_worktree` a verifier could write a file and `chmod 000` its directory, and
+        // the fingerprint would say nothing changed.
+        use std::os::unix::fs::PermissionsExt as _;
+        if !have_git() {
+            return;
+        }
+        let (_dir, repo) = repo_with_work();
+        let hidden = repo.join("hidden");
+        std::fs::create_dir_all(&hidden).expect("mkdir");
+        std::fs::write(hidden.join("planted.txt"), "unseen\n").expect("write");
+        let mode = |bits| std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(bits));
+        mode(0o000).expect("chmod");
+        // Root reads it regardless, and then there is nothing to refuse.
+        let readable_anyway = std::fs::read_dir(&hidden).is_ok();
+        let result = tree_fingerprint(&repo, &Arc::new(AtomicBool::new(false)));
+        mode(0o755).expect("chmod back, so the tempdir can be removed");
+        if readable_anyway {
+            return;
+        }
+        let error = result.expect_err("a partial walk must not pass for a whole one");
+        assert!(error.contains("could not be read"), "{error}");
+    }
+
+    #[test]
     fn a_forged_index_stat_cannot_hide_an_edit_to_a_clean_file() {
         // The verifier edits a clean file to any content and length, then writes the new
         // file's stat into its index entry, keeping the old object id. The entry is not racy,
@@ -2295,7 +2330,9 @@ mod fingerprint_tests {
         for entry in index.entries_mut() {
             entry.stat = stat;
         }
-        index.write(Default::default()).expect("write index");
+        index
+            .write(Default::default(), Default::default())
+            .expect("write index");
         // Every entry got `clean.txt`'s stat, so the others now differ from the index too;
         // what matters is that the edit is seen.
         let change = fingerprint(&repo).changes_since(&before);

@@ -211,11 +211,12 @@ overriding known names:
 | Control | Why it holds by construction |
 | --- | --- |
 | No repository-selected filter program | Every conversion goes through a `gix_filter::Pipeline` this code builds with an **empty driver list** (`repo_observe::build_platform`). A `[filter "<name>"]` section is reachable only by looking the name up in that vector; an empty vector means a `.gitattributes` `filter=<name>` matches nothing. It is not an enumeration of denied names. |
-| No `fsmonitor` program | gix does not implement an fsmonitor hook; `core.fsmonitor` is never read as a program. |
+| No `fsmonitor` program | gix has an fsmonitor module, behind cargo features (`fsmonitor*`) this workspace does not enable, so it is not compiled in; `core.fsmonitor` is never read as a program. |
 | No hooks | gix does not implement git hooks; `core.hooksPath` is not consulted. |
 | No external diff / textconv | The diff platform's driver list is also empty, and `prepare_diff_command` / `prepare_binary_to_text_cmd` are never called. The built-in diff runs with `Mode::ToGit`, whose `to_worktree()` is false, so binary-to-text is unreachable even if a driver existed. |
 | No lazy fetch, credential helper or pager | gix is built without a network client and spawns no transport, and there is no pager. |
 | No index writes | gix computes status without refreshing or writing the index. |
+| No silently partial listing | gix skips a directory it cannot read and only counts it (`read_dir_errors`). A nonzero count fails the observation, and the verifier fingerprint with it, so `chmod 000` cannot hide a file. |
 
 The mid-observation window that the CLI path could only *detect* is now irrelevant rather than
 detected. gix loads the repository configuration into memory when it opens the repository and does

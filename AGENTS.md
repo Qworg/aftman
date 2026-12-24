@@ -94,8 +94,8 @@ passes locally and fails in CI, or the reverse, is a bug in this file.
   refresh brings in. After cloning, `git submodule update --init` if you want the audit to
   work locally.
 - **`unsafe` is forbidden workspace-wide** (that is why there is no double fork). `rust-version` is
-  1.88 — the floor set by a `time` security fix, not a preference — which is also why the TUI uses
-  ratatui 0.30 rather than 0.29.
+  1.95 — the floor set by a security fix, not a preference: the first `gix` without the unsound
+  `heapless` 0.8 requires it.
 - **How a milestone is run, if you are repeating it:** each stage implemented by one agent in its
   own git worktree; reviewed by a separate adversarial reviewer given the code and the contract but
   *not* the implementer's reasoning, who must prove findings with probes; fixed; then the

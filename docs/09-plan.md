@@ -621,7 +621,7 @@ driver lists are built empty and the plumbing is the same `gix_status` entry poi
 `prepare_binary_to_text_cmd` are never called. There is **no CLI fallback**: if gix cannot open or
 observe the repository, the cycle gets no git evidence and the existing `observation_note`.
 
-**What it cost.** `gix 0.89` with a deliberately narrow feature set (`status`, `revision`, `sha1`,
+**What it cost.** `gix` (0.89 then, 0.91 now) with a deliberately narrow feature set (`status`, `revision`, `sha1`,
 `interrupt`) — the investigation's probe added roughly 120–140 crates to the graph. In exchange
 `aftman-daemon` spawns no subprocess for observation at all. The fidelity work was the larger
 part: git's `XY path` status columns, C-style path quoting, `diff --git` / `index` / `---` /

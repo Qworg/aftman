@@ -283,6 +283,7 @@ pub async fn doctor(
         }
     }
     ensemble_section(ctx, &mut problems)?;
+    retries_section(ctx, &mut problems)?;
     outln!()?;
     outln!(
         "git         {} (not needed by aftman; repositories are read in-process)",
@@ -307,6 +308,42 @@ pub async fn doctor(
     }
     outln!("ready for a live run")?;
     Ok(exit::FINISHED)
+}
+
+/// What a retry does with the session of the worker it replaces, as a run would load it
+/// (`docs/04-workers.md` §2.1).
+fn retries_section(ctx: &Ctx, problems: &mut bool) -> Result<(), CliError> {
+    outln!()?;
+    outln!("retries")?;
+    match crate::factory::load_workers_from(ctx.inputs.config_file.as_deref()) {
+        Ok(settings) => {
+            outln!(
+                "  resume on retry {} ([workers] resume_on_retry; --resume-on-retry turns it on \
+                 for one run)",
+                if settings.resume_on_retry {
+                    "on"
+                } else {
+                    "off"
+                }
+            )?;
+            outln!(
+                "                  continues claude (--resume) and agy (--conversation); pi and \
+                 generic always start fresh"
+            )?;
+        }
+        // Already named, once, under `ensemble` above: the file's error, not this table's.
+        Err(crate::factory::FactoryError::Syntax { .. }) => {
+            outln!(
+                "  not read    the config file could not be parsed (the error is under ensemble)"
+            )?;
+            *problems = true;
+        }
+        Err(error) => {
+            outln!("  INVALID     {error}")?;
+            *problems = true;
+        }
+    }
+    Ok(())
 }
 
 /// The `[ensemble]` table as a run would load it (`docs/06-ensemble.md` §12).
@@ -443,6 +480,10 @@ fn unmatched_lines(
 enum ProbeVerdict {
     /// The stream parsed and carried something.
     Working,
+    /// The stream parsed and the backend said, in it, that the turn failed
+    /// (`StreamActivity::terminal_error`). Installed, and not working, with the backend's own
+    /// reason — which an `Empty` verdict used to hide.
+    Failed,
     /// The stream parsed but carried no prose, no tool calls and no tokens. Installed, and not
     /// working — the case that let a broken `pi` model read as "stream parsed".
     Empty,
@@ -463,6 +504,12 @@ fn probe_verdict(activity: &aftman_core::activity::StreamActivity) -> ProbeVerdi
     }
     if !activity.looks_structured() {
         return ProbeVerdict::Drift;
+    }
+    // Before `Empty`: a failed turn usually also said nothing, and the reason is the useful
+    // part. And before `Working`: a turn that spoke and then failed (agy's print timeout
+    // returns a partial response) did not work.
+    if activity.terminal_error.is_some() {
+        return ProbeVerdict::Failed;
     }
     if activity.produced_nothing() {
         return ProbeVerdict::Empty;
@@ -516,8 +563,8 @@ fn help_mentions(help: &str, flag: &str) -> bool {
 /// One agent CLI: present, which version, and whether it still accepts every flag aftman
 /// passes.
 ///
-/// The flag list comes from the argv the backend itself builds
-/// (`aftman_workers::backends::spec_flags`), so it cannot drift from what a run would pass —
+/// The flag list comes from the argv the backend itself builds, for every kind of turn
+/// (`aftman_workers::backends::preflight_flags`), so it cannot drift from what a run would pass —
 /// which is exactly the failure this is here to catch.
 fn worker_line(kind: WorkerKind, problems: &mut bool) -> Result<(), CliError> {
     let name = kind.as_str();
@@ -541,7 +588,11 @@ fn worker_line(kind: WorkerKind, problems: &mut bool) -> Result<(), CliError> {
         .and_then(|program| crate::verified::installed_version(&program, &[]))
         .unwrap_or_else(|| "version unknown".to_owned());
     let help = capture(&spec.program, &["--help"]).unwrap_or_default();
-    let flags = aftman_workers::backends::spec_flags(&spec.args);
+    // Every kind of turn's flags, so one only a verifier passes is checked too.
+    let flags = match aftman_workers::backends::preflight_flags(kind, "preflight") {
+        Some(Ok(flags)) => flags,
+        _ => aftman_workers::backends::spec_flags(&spec.args),
+    };
     let missing: Vec<&str> = flags
         .iter()
         .filter(|flag| !help_mentions(&help, flag))
@@ -672,6 +723,20 @@ async fn probe_workers_live(problems: &mut bool) -> Result<(), CliError> {
                         }
                         *problems = true;
                     }
+                    ProbeVerdict::Failed => {
+                        outln!("             {}", activity.summary())?;
+                        outln!(
+                            "             FAILED: the stream parsed, and the CLI reported that the \
+                             turn failed: {}. The CLI is installed and not working — check its \
+                             model, login and quota.",
+                            activity.terminal_error.as_deref().unwrap_or_default()
+                        )?;
+                        let why = stderr_excerpt(&String::from_utf8_lossy(&output.stderr));
+                        if !why.is_empty() {
+                            outln!("             stderr: {why}")?;
+                        }
+                        *problems = true;
+                    }
                     ProbeVerdict::Empty => {
                         outln!("             {}", activity.summary())?;
                         outln!(
@@ -707,8 +772,9 @@ async fn probe_workers_live(problems: &mut bool) -> Result<(), CliError> {
     Ok(())
 }
 
-/// How long an RPC session may take to exit once its input has closed.
-const RPC_CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
+/// How long an RPC session may take to exit once its input has closed: exactly what a run
+/// allows it. A longer wait here would verify a pi that every run then kills.
+const RPC_CLOSE_GRACE: std::time::Duration = aftman_workers::subprocess::DEFAULT_CLOSE_GRACE;
 
 /// What one `pi --mode rpc` turn did.
 #[derive(Debug, Default)]
@@ -733,7 +799,8 @@ enum RpcConclusion {
     NeverSettled,
     /// Settled with `aborted: true`: the turn did not complete.
     Aborted,
-    /// Settled, but kept running after its input closed: a run would not end.
+    /// Settled, but kept running after its input closed: its orderly shutdown is broken, and a
+    /// run would end only by killing it after the close grace.
     DidNotExit,
     /// Settled and exited, but not with 0: every run would be recorded `Failed`.
     ExitedWith(Option<i32>),
@@ -855,8 +922,9 @@ async fn rpc_turn(
 ///
 /// The `pi` probed is the one this shell's worker environment finds, which is the one a run
 /// started from this shell would execute; its absolute path is what is recorded.
-/// `pi --mode rpc` is the one launch shape with no recorded fixture, so this probe is what
-/// stands in for one, and it says so whichever way it goes.
+/// `pi --mode rpc` is the one launch shape a recording cannot vouch for on its own — a session
+/// depends on the installed pi settling and exiting when its input closes — so this probe is
+/// what unlocks it, and it says so whichever way it goes.
 async fn probe_pi_rpc(data_dir: &Path, problems: &mut bool) -> Result<(), CliError> {
     let spec = aftman_workers::backends::rpc_probe_spec();
     let name = "pi rpc";
@@ -948,6 +1016,7 @@ async fn probe_pi_rpc(data_dir: &Path, problems: &mut bool) -> Result<(), CliErr
                 match verdict {
                     ProbeVerdict::Silent => "no stream on stdout",
                     ProbeVerdict::Drift => "DRIFT",
+                    ProbeVerdict::Failed => "FAILED",
                     ProbeVerdict::Empty => "EMPTY",
                     ProbeVerdict::Working => "working",
                 },
@@ -955,6 +1024,9 @@ async fn probe_pi_rpc(data_dir: &Path, problems: &mut bool) -> Result<(), CliErr
                 turn.activity.unparsed_lines,
                 turn.activity.summary()
             )?;
+            if let Some(reason) = &turn.activity.terminal_error {
+                outln!("             pi's own reason: {reason}")?;
+            }
         }
         RpcConclusion::NeverSettled => {
             outln!(
@@ -966,11 +1038,7 @@ async fn probe_pi_rpc(data_dir: &Path, problems: &mut bool) -> Result<(), CliErr
             outln!("             the turn settled as aborted; {locked}")?;
         }
         RpcConclusion::DidNotExit => {
-            outln!(
-                "             settled, but still running {}s after its input closed, so a run \
-                 would not end; {locked}",
-                RPC_CLOSE_GRACE.as_secs()
-            )?;
+            outln!("             {}", did_not_exit_reason(locked))?;
         }
         RpcConclusion::ExitedWith(code) => {
             outln!(
@@ -987,6 +1055,20 @@ async fn probe_pi_rpc(data_dir: &Path, problems: &mut bool) -> Result<(), CliErr
         }
     }
     Ok(())
+}
+
+/// Why a session that settled but did not exit when its input closed is not verified.
+///
+/// A run does end such a session — it kills the group after the close grace and records the
+/// worker completed (`docs/04-workers.md` §3.2) — so the reason is not that a run would hang;
+/// it is that this pi's orderly shutdown is broken, and every `--steer` run would end by a kill.
+fn did_not_exit_reason(locked: &str) -> String {
+    format!(
+        "settled, but still running {}s after its input closed: pi's orderly shutdown did not \
+         work, and every run would have its process group ended at that point instead of \
+         exiting; {locked}",
+        RPC_CLOSE_GRACE.as_secs()
+    )
 }
 
 /// Up to three non-empty lines of a CLI's stderr, bounded, for a one-line explanation.
@@ -1090,6 +1172,14 @@ fn web_section() {
     outln!("web").ok();
     let config = match aftman_web::WebConfig::load(config_home.as_deref(), &env) {
         Ok(config) => config,
+        // Already named, once, under `ensemble`: the file's error, not this table's.
+        Err(aftman_web::WebConfigError::Syntax { .. }) => {
+            outln!(
+                "  not read    the config file could not be parsed (the error is under ensemble)"
+            )
+            .ok();
+            return;
+        }
         Err(error) => {
             outln!("  configuration refused: {error}").ok();
             return;
@@ -1162,6 +1252,7 @@ mod tests {
         ProbeVerdict, RpcConclusion, help_mentions, probe_verdict, rpc_conclusion, rpc_turn,
         stderr_excerpt,
     };
+    use aftman_core::job::WorkerKind;
     use std::time::Duration;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1198,10 +1289,42 @@ mod tests {
 
     #[tokio::test]
     async fn an_rpc_session_that_ignores_its_closed_input_is_not_verified() -> TestResult {
-        // A run would close stdin at agent_settled and then wait for an exit that never comes.
+        // A run would close stdin at agent_settled and get no exit: it would have to kill it.
         let turn = fake_session(&format!("{SETTLED_TURN} exec sleep 30")).await?;
         assert_eq!(rpc_conclusion(&turn), RpcConclusion::DidNotExit, "{turn:?}");
         Ok(())
+    }
+
+    #[test]
+    fn a_session_that_does_not_exit_is_explained_as_a_run_now_sees_it() {
+        // Review finding F4. A run no longer waits forever for such a session: it ends the
+        // group after the close grace and records the worker completed. The gate stays shut,
+        // but its reason must say what a run would actually do.
+        let reason = super::did_not_exit_reason("--steer stays locked");
+        assert!(!reason.contains("would not end"), "{reason}");
+        assert!(reason.contains("ended"), "{reason}");
+        assert!(
+            reason.contains(&format!(
+                "{}s",
+                aftman_workers::subprocess::DEFAULT_CLOSE_GRACE.as_secs()
+            )),
+            "{reason}"
+        );
+        assert!(reason.ends_with("--steer stays locked"), "{reason}");
+    }
+
+    #[test]
+    fn the_probe_allows_a_session_no_longer_to_exit_than_a_run_does() {
+        // Final review F3. The probe waited 15 s for the exit after the input closed, a run
+        // 10 s, so a pi that exited 12 s after the close was verified by the probe and then
+        // killed by every run. One value, the run's.
+        let run = aftman_workers::subprocess::DEFAULT_CLOSE_GRACE;
+        assert_eq!(super::RPC_CLOSE_GRACE, run);
+        let reason = super::did_not_exit_reason("--steer stays locked");
+        assert!(
+            reason.contains(&format!("still running {}s after", run.as_secs())),
+            "{reason}"
+        );
     }
 
     #[tokio::test]
@@ -1308,6 +1431,70 @@ mod tests {
             ..StreamActivity::default()
         };
         assert_eq!(probe_verdict(&drift), ProbeVerdict::Drift);
+    }
+
+    /// Recorded failures (`crates/aftman-workers/tests/fixtures/README.md`).
+    const CLAUDE_FAILED: &str =
+        include_str!("../../../aftman-workers/tests/fixtures/claude/failed-bad-model.jsonl");
+    const AGY_FAILED: &str =
+        include_str!("../../../aftman-workers/tests/fixtures/agy/failed-bad-model.jsonl");
+    const AGY_TIMEOUT: &str =
+        include_str!("../../../aftman-workers/tests/fixtures/agy/failed-print-timeout.jsonl");
+    const PI_NO_KEY: &str =
+        include_str!("../../../aftman-workers/tests/fixtures/pi/failed-no-api-key.jsonl");
+    const PI_NO_KEY_STDERR: &str =
+        include_str!("../../../aftman-workers/tests/fixtures/pi/failed-no-api-key.stderr");
+    const PI_BAD_MODEL_STDERR: &str =
+        include_str!("../../../aftman-workers/tests/fixtures/pi/failed-bad-model.stderr");
+
+    #[test]
+    fn a_probe_whose_backend_reported_a_failure_says_failed_with_its_reason() {
+        // The t016 finding: the EMPTY verdict hid the backend's own reason. A recorded failed
+        // run is now FAILED, and the reason is on the activity the verdict prints.
+        for (kind, text, reason) in [
+            (
+                WorkerKind::Claude,
+                CLAUDE_FAILED,
+                "There's an issue with the selected model (no-such-model).",
+            ),
+            (WorkerKind::Agy, AGY_FAILED, "invalid model selection"),
+            (WorkerKind::Agy, AGY_TIMEOUT, "print_timeout: print timeout"),
+        ] {
+            let (_, activity) = aftman_workers::decode_all(kind, text);
+            assert_eq!(probe_verdict(&activity), ProbeVerdict::Failed, "{kind:?}");
+            assert!(
+                activity
+                    .terminal_error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with(reason)),
+                "{kind:?}: {activity:?}"
+            );
+        }
+        // A turn that spoke and then failed did not work either.
+        let spoke_then_failed = aftman_core::activity::StreamActivity {
+            assistant_text: "partial".into(),
+            terminal_error: Some("print_timeout: partial".into()),
+            lines: 3,
+            ..Default::default()
+        };
+        assert_eq!(probe_verdict(&spoke_then_failed), ProbeVerdict::Failed);
+    }
+
+    #[test]
+    fn pi_s_recorded_failures_put_the_reason_on_stderr() {
+        // pi 1.8.0 fails before its stream starts: no key leaves a lone session header (EMPTY),
+        // a bad model leaves stdout empty (no stream). Either way the reason is on stderr,
+        // after a warning line, so the excerpt must reach past the first line.
+        let (_, activity) = aftman_workers::decode_all(WorkerKind::Pi, PI_NO_KEY);
+        assert_eq!(probe_verdict(&activity), ProbeVerdict::Empty);
+        assert!(stderr_excerpt(PI_NO_KEY_STDERR).contains("No API key found for openai."));
+
+        let (_, activity) = aftman_workers::decode_all(WorkerKind::Pi, "");
+        assert_eq!(probe_verdict(&activity), ProbeVerdict::Silent);
+        assert!(
+            stderr_excerpt(PI_BAD_MODEL_STDERR)
+                .contains("Error: Model \"nonexistent/nomodel\" not found.")
+        );
     }
 
     #[test]

@@ -1,0 +1,185 @@
+aftman 0.1.0
+state dir   ~/.local/state/aftman
+            present
+
+daemon
+  socket      ~/.aftman/aftman.sock
+  socket mode 0600
+  directory   ~/.aftman (0700)
+  pid file    ~/.aftman/aftman.pid
+  reachable   yes (pid 43493, version 0.1.0, up 599s, 0 run(s) live of 18)
+  its state   ~/.local/state/aftman
+  provider   configured, model jev-latest, https://api.typesafe.ai  (the daemon's environment)
+  yours      configured, model jev-latest, https://api.typesafe.ai  (this shell)
+  state lock  held by pid 43493
+
+web
+  enabled     no (set [web] enabled = true, or serve --bind)
+
+workers
+  simulated  available (offline; no agent binary needed)
+  pi         1.8.0
+             all 6 flag(s) aftman passes are still in --help
+  agy        1.5.27
+             all 7 flag(s) aftman passes are still in --help
+  claude     2.1.340 (Claude Code)
+             all 9 flag(s) aftman passes are still in --help
+  generic    available (needs --cmd)
+  herdr:pane not available from the command line (herdr surface, M6)
+
+decision model
+  config file ~/.config/aftman/.env (loaded)
+  base url    https://api.typesafe.ai
+  model       jev-latest
+  timeout     10s
+  retries     2
+  budget      pair 20000 bytes, request 120000 bytes
+  credential  present in the config file
+  endpoint    https://api.typesafe.ai/v1/systemone
+  transport   HTTPS
+
+ensemble
+  config file ~/.config/aftman/config.toml (absent)
+  enabled     false (--ensemble turns it on for one run)
+  margin      0.15
+  rungs       refresh_evidence, reframe_same_model, human
+  limits      3 refreshes per check, 20 opinions per run, 120s per opinion, cooldown 10 cycles, a person after 2 cycles
+  reframable  10 of 10 thresholded checks (R2)
+
+retries
+  resume on retry off ([workers] resume_on_retry; --resume-on-retry turns it on for one run)
+                  continues claude (--resume) and agy (--conversation); pi and generic always start fresh
+
+git         found (not needed by aftman; repositories are read in-process)
+
+repository  target/live-repo
+  git repository
+
+ready for a live run
+aftman 0.1.0
+state dir   ~/.local/state/aftman
+            present
+
+daemon
+  socket      ~/.aftman/aftman.sock
+  socket mode absent
+  directory   ~/.aftman (absent)
+  pid file    ~/.aftman/aftman.pid
+  reachable   no (not running; it starts on demand)
+
+web
+  enabled     no (set [web] enabled = true, or serve --bind)
+
+workers
+  simulated  available (offline; no agent binary needed)
+  pi         1.8.0
+             all 6 flag(s) aftman passes are still in --help
+  agy        1.5.27
+             all 7 flag(s) aftman passes are still in --help
+  claude     2.1.340 (Claude Code)
+             all 9 flag(s) aftman passes are still in --help
+  generic    available (needs --cmd)
+  herdr:pane not available from the command line (herdr surface, M6)
+
+decision model
+  config file ~/.config/aftman/.env (loaded)
+  base url    https://api.typesafe.ai
+  model       jev-latest
+  timeout     10s
+  retries     2
+  budget      pair 20000 bytes, request 120000 bytes
+  credential  present in the config file
+  endpoint    https://api.typesafe.ai/v1/systemone
+  transport   HTTPS
+
+  probing (one billable question, no retries)...
+  reachable   yes
+  answered by jev-1.14.0
+  latency     217.503235ms
+  sample      p = 0.40 (value is arbitrary; this is a liveness check)
+
+ensemble
+  config file ~/.config/aftman/config.toml (absent)
+  enabled     false (--ensemble turns it on for one run)
+  margin      0.15
+  rungs       refresh_evidence, reframe_same_model, human
+  limits      3 refreshes per check, 20 opinions per run, 120s per opinion, cooldown 10 cycles, a person after 2 cycles
+  reframable  10 of 10 thresholded checks (R2)
+
+retries
+  resume on retry off ([workers] resume_on_retry; --resume-on-retry turns it on for one run)
+                  continues claude (--resume) and agy (--conversation); pi and generic always start fresh
+
+git         found (not needed by aftman; repositories are read in-process)
+
+ready for a live run
+aftman 0.1.0
+state dir   ~/.local/state/aftman
+            present
+
+daemon
+  socket      ~/.aftman/aftman.sock
+  socket mode absent
+  directory   ~/.aftman (absent)
+  pid file    ~/.aftman/aftman.pid
+  reachable   no (not running; it starts on demand)
+
+web
+  enabled     no (set [web] enabled = true, or serve --bind)
+
+workers
+  simulated  available (offline; no agent binary needed)
+  pi         1.8.0
+             all 6 flag(s) aftman passes are still in --help
+  agy        1.5.27
+             all 7 flag(s) aftman passes are still in --help
+  claude     2.1.340 (Claude Code)
+             all 9 flag(s) aftman passes are still in --help
+  generic    available (needs --cmd)
+  herdr:pane not available from the command line (herdr surface, M6)
+
+decision model
+  config file ~/.config/aftman/.env (loaded)
+  base url    https://api.typesafe.ai
+  model       jev-latest
+  timeout     10s
+  retries     2
+  budget      pair 20000 bytes, request 120000 bytes
+  credential  present in the config file
+  endpoint    https://api.typesafe.ai/v1/systemone
+  transport   HTTPS
+
+ensemble
+  config file ~/.config/aftman/config.toml (absent)
+  enabled     false (--ensemble turns it on for one run)
+  margin      0.15
+  rungs       refresh_evidence, reframe_same_model, human
+  limits      3 refreshes per check, 20 opinions per run, 120s per opinion, cooldown 10 cycles, a person after 2 cycles
+  reframable  10 of 10 thresholded checks (R2)
+
+retries
+  resume on retry off ([workers] resume_on_retry; --resume-on-retry turns it on for one run)
+                  continues claude (--resume) and agy (--conversation); pi and generic always start fresh
+
+git         found (not needed by aftman; repositories are read in-process)
+
+worker probe (each installed CLI, one trivial turn; costs the agent's tokens)
+  pi         running one turn...
+             exit 0 in 5.563076518s
+             0 tool call(s) · 15579 tokens
+             stream parsed: the installed CLI still speaks the format aftman decodes
+  agy        running one turn...
+             exit 0 in 5.746729262s
+             0 tool call(s) · 10147 tokens
+             stream parsed: the installed CLI still speaks the format aftman decodes
+  claude     running one turn...
+             exit 0 in 1.611484664s
+             0 tool call(s) · 6 tokens
+             stream parsed: the installed CLI still speaks the format aftman decodes
+  pi rpc     running one turn (this is what unlocks --steer)...
+             ~/.local/share/fnm/node-versions/v24.12.0/installation/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js (1.8.0)
+             exit 0 in 2.614464854s
+             0 tool call(s) · 15581 tokens
+             verified: the session decoded, settled, and exited 0 when its input closed. --steer is unlocked for this pi
+
+ready for a live run

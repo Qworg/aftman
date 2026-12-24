@@ -85,6 +85,7 @@ pub struct RunConfig {                  // resolved for one run; env/config merg
     pub max_assessments: u32,           // default 400
     pub steering_enabled: bool,
     pub max_steers_per_worker: u32,     // default 1
+    pub resume_on_retry: bool,          // default false; --resume-on-retry; 04-workers.md §2.1
 }
 
 pub enum FactoryStatus {
@@ -118,6 +119,15 @@ pub struct WorkerRecord {
     pub activity: Option<StreamActivity>, // decoded structured stream; None if the backend has none
     pub steers: Vec<SteerRecord>,
     pub artifact_ref: Option<String>,   // herdr pane id / agent name, for the surface
+    pub resume: Option<RetryContinuity>, // a Retry's coding worker only; see below
+}
+
+// How a retry's coding worker began (04-workers.md §2.1). Names a worker, never the
+// backend's session id, which stays on the earlier worker's `activity`.
+pub enum RetryContinuity { Resumed { from: WorkerId }, Fresh { reason: FreshStart } }
+pub enum FreshStart {
+    Disabled, BackendCannotResume, NoPreviousWorker, PreviousWasVerifier,
+    DifferentBackend, NoSessionId,
 }
 ```
 
@@ -705,7 +715,7 @@ Variant notes, because three of these were previously cited in prose without exi
 
 - `RunCreated` — payload `{repo, launch?}`. `launch` is the opaque, bounded
   `RuntimeDeps::launch` map (how the worker was launched: `permissions`, `external_sandbox`,
-  `steering`); see §11. Core never reads it.
+  `steering`, `resume_on_retry`); see §11. Core never reads it.
 - `WorkerTerminated` — payload `{worker_id, cause, reason, ...}`. `cause: "orphaned"` (written by
   restart recovery for a worker its dead supervisor left behind) adds `pgid`, `result`
   (`killed` | `already_gone` | `unverified`) and `detail`.
@@ -723,6 +733,7 @@ Payloads added for the control plane (every payload also carries `schema_version
 | Kind | Fields |
 | --- | --- |
 | `WorkerOutput` | `worker_id`, `text` (only the bytes that arrived since the previous flush, at most `WORKER_OUTPUT_EVENT_CAP_BYTES` = 8192, newest kept, cut on a character boundary), `bytes` (how many new bytes arrived), `truncated` (`bytes` > `text` length), `exit` (the worker's final flush). Never emitted empty, so **the end of a worker is signalled by `WorkerCompleted` / `WorkerTerminated`, not by the presence of an `exit: true` output event** (a worker whose last bytes were already flushed has none). Every path that ends a worker (completion, cancel, `Stop`, supersede, run end) reaps it and then flushes what remains. Deliberately left out of the event summaries fed to the model: summaries carry no payload text, and output must not be echoed into the model-facing history through the log. |
+| `WorkerStarted` | `worker_id`, `kind`, `task`, `mission_excerpt` (≤ 200 chars), `supports_steering`, and for a coding worker a `Retry` started, `resume`: the serialized `RetryContinuity` — `{"outcome": "resumed", "from": <worker id>}` or `{"outcome": "fresh", "reason": <FreshStart>}` (doc 04 §2.1). Never the backend's session id: that is an argv value, not evidence, and stays on the earlier worker's `activity`. |
 | `WorkerSteered` | `source` (`supervisor` \| `human`), `worker_id`, `outcome`, `accepted`, and for a human steer `excerpt` (≤ 200 chars). |
 | `WorkerCompleted` | `worker_id`, `outcome`, `success` (about the **exit code**), `empty` (about whether it said anything: no prose, no tool calls and no tokens for a structured backend; no output at all for one without a stream). The two are different questions — a worker that exits 0 having done nothing is not a completed job — and a surface should show both. See [10-live-validation.md](10-live-validation.md) step 2 for the case that motivated it. |
 | `WorkerTerminated` | Uniform: `worker_id`, `cause` (`stopped` for a `Stop` directive, `cancelled`, `superseded` for a `Retry`, `run_ended` when the run ended with a worker still live), `reason`. A worker that had already completed when its stop was seen is recorded by `WorkerCompleted` instead. |
@@ -950,6 +961,7 @@ pub trait Worker: Send + Sync {
     fn kind(&self) -> WorkerKind;
     fn supports_steering(&self) -> bool;
     fn artifact_ref(&self) -> Option<String> { None }
+    fn can_resume(&self) -> bool { false }   // honours WorkerCtx::resume; claude and agy
 
     async fn run(&self, ctx: WorkerCtx, emit: WorkerEventSink) -> Result<WorkerOutcome>;
     async fn steer(&self, message: &str) -> Result<SteerOutcome>;
@@ -962,6 +974,7 @@ pub struct WorkerCtx {
     pub mission: String,
     pub timeout: Duration,
     pub model: Option<String>,
+    pub resume: Option<String>,          // backend session to continue; argv only, never evidence
     pub allowed_tools: Option<Vec<String>>,
     pub env: WorkerEnv,                  // scrubbed; see §10
 }
@@ -976,7 +989,9 @@ Requirements for every backend:
   grandchildren;
 - stdout and stderr are read concurrently and feed `BoundedLog`;
 - termination is **interrupt, then grace, then kill**: `SIGINT`, wait `terminate_grace` (default
-  5s), `SIGKILL` the group;
+  5s), `SIGKILL` the group. For a `pi --mode rpc` session stopped for a timeout or a
+  cancellation, the interrupt is pi's own `abort` command and a closed stdin instead of `SIGINT`
+  ([04-workers.md](04-workers.md) §3.2, §11);
 - launch failure is surfaced as `WorkerStatus::Failed` with the resolved argv and the scrubbed env
   *keys* (never values) in the event;
 - `supports_steering` is honest. A backend that cannot accept mid-turn input returns
@@ -1044,7 +1059,7 @@ Methods (every params struct rejects unknown fields; a method with no params acc
 | --- | --- | --- |
 | `daemon.status` | none | `{version, uptime_secs, pid, runs_total, runs_active}` |
 | `daemon.stop` | none | `{ok}` (graceful shutdown) |
-| `run.start` | `repo, job` + optional `worker, cmd, permissions, effort, steer, external_sandbox, model, verify, ensemble, simulate_model, env` (the flags of `aftman run`) | `{run_id}` |
+| `run.start` | `repo, job` + optional `worker, cmd, permissions, effort, steer, external_sandbox, model, verify, ensemble, resume_on_retry, simulate_model, env` (the flags of `aftman run`) | `{run_id}` |
 | `run.list` | `status?[], limit?, cursor?` | `{runs: RunSummary[], next_cursor}` |
 | `run.get` | `run_id` | `RunState` |
 | `run.events` | `run_id, from_seq?, limit?` | `{events: EventEnvelope[], has_more}` |
@@ -1065,6 +1080,11 @@ follow such a run polls `run.events`. It is always true for an all-runs stream. 
 also returns **`state_dir`** (the directory the daemon serves, so a client can notice its own
 `--data-dir` differs), **`started_at`** (RFC 3339, from the injected clock) and **`info`** (free-form
 strings from the composition root, at most 32 entries, keys at most 64 bytes, values at most 256).
+The other direction matters too: `run.start`'s params are `deny_unknown_fields`, so a client sends
+a `run.start` key added after the M3 protocol **only when it is used** (`skip_serializing_if`):
+`resume_on_retry` only when true, `env` only when non-empty. A plain `aftman run` from an upgraded
+client therefore still starts a run on a daemon that was started before the upgrade; a run that
+uses a newer option is refused by that daemon, naming the key, rather than run without it.
 **`env` is the run's forwarded environment**, and it is bounded like every other field (hard
 rule 5): at most `MAX_ENV_ENTRIES` (64) entries, `MAX_ENV_NAME_BYTES` (256) per name,
 `MAX_ENV_VALUE_BYTES` (8 KiB) per value, and `MAX_ENV_TOTAL_BYTES` (32 KiB) overall. A name must
@@ -1301,8 +1321,9 @@ idle_poll_interval_ms = 30000
 skip_unchanged_assessments = true
 
 [workers]
-default = "pi"
-terminate_grace_ms = 5000
+resume_on_retry = false     # read (M8); docs/04-workers.md §2.1
+# default = "pi"            # design: refused until built
+# terminate_grace_ms = 5000 # design: refused until built
 
 [ensemble]
 enabled = false             # see docs/06-ensemble.md; false ⇒ exact upstream thresholds
@@ -1352,11 +1373,14 @@ upstream names for compatibility: `TYPESAFE_API_KEY`, `TYPESAFE_BASE_URL`.
 
 Config is parsed with `deny_unknown_fields` so a typo is an error, not a silent default.
 
-**Status (M5): two tables of the file above are read; the rest is design.** `config.toml`
-(`$XDG_CONFIG_HOME/aftman/config.toml`, else `~/.config/aftman/config.toml`) is read by two
-loaders, each with `deny_unknown_fields`, each accepting the other's table unread and refusing any
-other: the web surface reads `[web]` at `aftman serve`; the run factory reads `[ensemble]` at every
-run start (`EnsembleSettings::from_config_toml`, validated by `EnsembleSettings::validate()`; a
+**Status (M8): three tables of the file above are read; the rest is design.** `config.toml`
+(`$XDG_CONFIG_HOME/aftman/config.toml`, else `~/.config/aftman/config.toml`) is read by three
+loaders, each with `deny_unknown_fields` on its own table. The web surface reads `[web]` at
+`aftman serve`. The run factory reads `[workers]` at every run start (`factory::load_workers_from`),
+of which only `resume_on_retry` is built: the other keys sketched above (`default`,
+`terminate_grace_ms`) and in doc 04 §8 are refused as unknown until they are. The web and ensemble
+loaders accept the other two tables unread and refuse any other table. The run factory reads
+`[ensemble]` at every run start (`EnsembleSettings::from_config_toml`, validated by `EnsembleSettings::validate()`; a
 typo, an out-of-range value, or `[ensemble.judge]` before S3 is a fatal `invalid_config` that names
 the key). `aftman run --ensemble` (the protocol's `ensemble: true`) can only set
 `ensemble.enabled = true`; every other key comes from the table, and the combination is validated
@@ -1365,8 +1389,15 @@ before: CLI flags and their environment variables (`AFTMAN_DATA_DIR`, `AFTMAN_SO
 credentials `TYPESAFE_*`), the bundled responsibility definitions and evidence plan (TOML, parsed
 with `deny_unknown_fields`), and compiled defaults for the remaining sections: `[obs]` is
 `ObsCaps::default()`, `[runtime]` is `RunConfig::default()`, `[jev.budget]` is the budget module's
-constants. `[jev]`, `[jev.budget]`, `[obs]`, `[runtime]`, `[workers]` and `[herdr]` are **designed
-but not yet read**, and are refused if present rather than silently ignored.
+constants. `[jev]`, `[jev.budget]`, `[obs]`, `[runtime]` and `[herdr]`, and every `[workers]` key
+but `resume_on_retry`, are **designed but not yet read**, and are refused if present rather than
+silently ignored. `aftman doctor` prints `[workers] resume_on_retry` under `retries`. A
+`config.toml` that is not TOML at all is one error about the file, with its line
+(`FactoryError::Syntax`), from whichever run-factory reader meets it first, never an error in a
+table that reader wanted; `doctor` shows it once, under `ensemble`, and says `not read` under
+`retries` and under `web`. The web reader tells the two apart as well (`WebConfigError::Syntax`
+for a file that is not TOML, `Parse` for a TOML file whose `[web]` it refuses), so `aftman serve`
+says which.
 
 ## 13. Logging and observability
 

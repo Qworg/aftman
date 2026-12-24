@@ -122,12 +122,16 @@ unaffected.
 The same logic applies one level down: a cloned repository can carry executable agent configuration
 (`pi` extensions and skills, `claude` project settings, `agy` projects). Aftman does not load it by
 default — `pi` runs with `--no-approve`, and `agy`/`claude` are not given project-config trust.
-`[workers] trust_project_config = true` opts in, is recorded in `meta.json`, and warns. See
+The design's `[workers] trust_project_config = true` would opt in, be recorded in `meta.json`,
+and warn; it is not built, and is refused as an unknown key today, so there is no opt-in. See
 [04-workers.md §8.2](04-workers.md).
 
-Provider keys are *not* granted by default. `[workers] inherit_provider_keys = ["ANTHROPIC_API_KEY"]`
-opts in for backends that need an API key instead of a login, and every run that does so records
-which keys were granted in `meta.json` (names only) and prints a warning.
+Provider keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`) are never granted
+to a worker: an agent authenticates through its own login. They count as supervisor secrets
+(`is_supervisor_secret`), so `--pass-env` refuses them too. The design's
+`[workers] inherit_provider_keys = ["ANTHROPIC_API_KEY"]` would opt in for a backend that needs an
+API key instead of a login, recording the names granted in `meta.json` and warning; it is not
+built, and is refused as an unknown key today.
 
 ### 2.3 Redaction
 
@@ -163,6 +167,9 @@ which keys were granted in `meta.json` (names only) and prints a warning.
 [workers.permissions]
 mode = "sandboxed"   # sandboxed | auto-approve | interactive
 ```
+
+The table is design and refused today ([04-workers.md §8](04-workers.md)); the posture is the
+run's `--permissions` flag, and `--external-sandbox` is the assertion of external isolation.
 
 - `sandboxed` (default) passes the backend's own sandbox flag where one exists.
 - `auto-approve` passes the backend's skip-permissions flag. Requires

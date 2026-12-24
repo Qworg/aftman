@@ -170,6 +170,8 @@ impl EnsembleSettings {
 /// `deny_unknown_fields`, so a misspelt table is an error rather than a silently ignored
 /// line. `[web]` belongs to the web surface (`aftman_web::config`), which reads and
 /// validates it; it is accepted here unread, as `[ensemble]` is accepted unread there.
+/// `[workers]` belongs to the run factory's worker settings (`aftman_cli::factory`), and is
+/// accepted here unread for the same reason.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConfigFile {
@@ -178,6 +180,9 @@ struct ConfigFile {
     #[serde(default)]
     #[allow(dead_code)]
     web: Option<toml::Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    workers: Option<toml::Value>,
 }
 
 /// Why the `[ensemble]` table could not be used.
@@ -602,9 +607,9 @@ rungs = ["refresh_evidence", "human"]
             EnsembleSettings::from_config_toml("")?,
             EnsembleSettings::default()
         );
-        // The web surface's table is someone else's, and is left alone.
+        // The web surface's table and the workers' are someone else's, and are left alone.
         let s = EnsembleSettings::from_config_toml(
-            "[web]\nbind = \"127.0.0.1:1\"\n\n[ensemble]\nenabled = true\nmax_evidence_refreshes_per_check = 5\n",
+            "[web]\nbind = \"127.0.0.1:1\"\n\n[workers]\nresume_on_retry = true\n\n[ensemble]\nenabled = true\nmax_evidence_refreshes_per_check = 5\n",
         )?;
         assert!(s.enabled);
         assert_eq!(s.max_evidence_refreshes_per_check, 5);

@@ -728,8 +728,10 @@ pub mod builtin {
                 return vec![proposal(
                     &self.id,
                     "core.completion:retry-stopped",
+                    // Not "with a fresh agent": under `--resume-on-retry` the runtime may
+                    // continue the stopped worker's session (`docs/04-workers.md` §2.1).
                     Directive::Retry {
-                        reason: "retrying stopped worker with a fresh agent".into(),
+                        reason: "retrying the stopped worker".into(),
                     },
                     priority::RETRY_STOPPED,
                 )];

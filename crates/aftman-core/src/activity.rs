@@ -49,6 +49,105 @@ impl StreamUsage {
 /// record without bound, which is the same reason the assistant prose is capped.
 pub const MAX_TOOL_CALLS: usize = 256;
 
+/// The most characters of a backend's own failure reason kept in
+/// [`StreamActivity::terminal_error`].
+///
+/// Enough for a provider's error sentence and a status code; not enough for the list of every
+/// model a CLI knows, which is what `agy` appends to an unknown-model error.
+pub const TERMINAL_ERROR_CHARS: usize = 500;
+
+/// The longest backend session id kept in [`StreamActivity::backend_session_id`].
+pub const MAX_SESSION_ID_CHARS: usize = 128;
+
+/// Whether a backend's session id may be kept, and later handed back to its CLI as an
+/// argument: 1 to [`MAX_SESSION_ID_CHARS`] characters of ASCII letters, digits, `_` and `-`.
+///
+/// Strict on purpose. The id comes from the worker's own stream, and anything that could be
+/// read as a flag, a path or a second argument is refused rather than escaped: a leading `-`
+/// is refused for that reason, though no recorded id has one.
+#[must_use]
+pub fn is_valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_SESSION_ID_CHARS
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// The most characters of a tool name kept, in [`ToolCall::name`] and in the log line.
+pub const TOOL_NAME_CHARS: usize = 64;
+
+/// Bound a tool name a backend reported: [`bound_line`] at [`TOOL_NAME_CHARS`], and `tool`
+/// when nothing is left.
+///
+/// The name is the agent's text, written to the readable log as a line of its own and shown
+/// to a model in the tool-name list.
+#[must_use]
+pub fn bound_tool_name(name: &str) -> String {
+    bound_line(name, TOOL_NAME_CHARS).unwrap_or_else(|| "tool".to_owned())
+}
+
+/// The longest terminal status kept in [`StreamActivity::terminal_status`].
+pub const TERMINAL_STATUS_CHARS: usize = 64;
+
+/// What [`StreamActivity::terminal_status`] holds when the backend's status was not a short,
+/// plain word.
+pub const UNRECOGNIZED_STATUS: &str = "unrecognized";
+
+/// Bound a backend's terminal status: kept as it is when it is 1 to [`TERMINAL_STATUS_CHARS`]
+/// characters of ASCII letters, digits and `_` (every status recorded is: `success`,
+/// `error_max_turns`, `SUCCESS`, `ERROR`), and [`UNRECOGNIZED_STATUS`] otherwise.
+///
+/// A status is a word, and it reaches a model. Replacing anything else, rather than cutting
+/// it, keeps a sentence — or 200 000 characters — out of a field a model reads as the
+/// backend's verdict.
+#[must_use]
+pub fn bound_terminal_status(status: &str) -> String {
+    let plain = !status.is_empty()
+        && status.len() <= TERMINAL_STATUS_CHARS
+        && status
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if plain {
+        status.to_owned()
+    } else {
+        UNRECOGNIZED_STATUS.to_owned()
+    }
+}
+
+/// Bound a backend's own failure reason for [`StreamActivity::terminal_error`]: [`bound_line`]
+/// at [`TERMINAL_ERROR_CHARS`].
+#[must_use]
+pub fn bound_terminal_error(text: &str) -> Option<String> {
+    bound_line(text, TERMINAL_ERROR_CHARS)
+}
+
+/// Bound text a backend wrote to one line of at most `cap_chars` characters.
+///
+/// Terminal control sequences are removed, every remaining run of whitespace (newlines and
+/// tabs included) becomes one space, and the result is capped at `cap_chars` characters, the
+/// last of which is `…` when it was cut. `None` when nothing is left (or `cap_chars` is 0).
+///
+/// One line, because such text is also written to the readable log as a line of its own, and
+/// a newline in it would let the backend forge the next one. The cap is a parameter, rather
+/// than a second cut by the caller, so the mark that says the text was cut is never itself
+/// cut off.
+#[must_use]
+pub fn bound_line(text: &str, cap_chars: usize) -> Option<String> {
+    let stripped = crate::ansi::strip_control(text);
+    let flat = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() || cap_chars == 0 {
+        return None;
+    }
+    if flat.chars().count() <= cap_chars {
+        return Some(flat);
+    }
+    let mut capped: String = flat.chars().take(cap_chars - 1).collect();
+    capped.push('…');
+    Some(capped)
+}
+
 /// The summary of one agent stream.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StreamActivity {
@@ -65,8 +164,28 @@ pub struct StreamActivity {
     pub usage: Option<StreamUsage>,
     /// `pi` reports whether the run was aborted rather than completing.
     pub aborted: Option<bool>,
-    /// The backend's own terminal status, where it reports one.
+    /// The backend's own terminal status, where it reports one: a short plain word, or
+    /// [`UNRECOGNIZED_STATUS`] (see [`bound_terminal_status`]).
     pub terminal_status: Option<String>,
+    /// The backend's own reason for failing, where it gave one: `claude`'s `result.result`
+    /// when `is_error`, `agy`'s `result.error` (behind its `finished_reason`) when the status
+    /// is `ERROR`, `pi`'s `errorMessage` on an assistant message that stopped with `error`.
+    ///
+    /// The backend's claim, not a verdict. One line, no control characters, at most
+    /// [`TERMINAL_ERROR_CHARS`] characters: it reaches a model. Defaulted, so a record written
+    /// before the field existed decodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_error: Option<String>,
+    /// The backend's own id for the session, which resuming it needs: `claude`'s
+    /// `session_id`, `agy`'s `conversation_id`. `pi` runs `--no-session`, so has none.
+    ///
+    /// Kept only when [`is_valid_session_id`] accepts it, because it is meant to be passed
+    /// back to the CLI as an argument; the decoder keeps the first one the stream names and
+    /// none at all if a later one disagrees (`docs/04-workers.md` §5). Supervisor bookkeeping, not evidence: it is **not**
+    /// projected into anything a model sees. Defaulted, so a record written before the field
+    /// existed decodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_session_id: Option<String>,
     /// Lines that did not parse. A stream that is *mostly* unparsed means the backend's
     /// format moved, which is worth surfacing rather than silently showing raw JSON.
     pub unparsed_lines: usize,
@@ -198,7 +317,62 @@ impl StreamActivity {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_TOOL_CALLS, StreamActivity, StreamUsage, ToolCall};
+    use super::{
+        MAX_SESSION_ID_CHARS, MAX_TOOL_CALLS, StreamActivity, StreamUsage, TERMINAL_ERROR_CHARS,
+        ToolCall, bound_terminal_error, is_valid_session_id,
+    };
+
+    #[test]
+    fn only_a_plain_session_id_is_accepted() {
+        assert!(is_valid_session_id("00000000-0000-7000-8000-000000000000"));
+        assert!(is_valid_session_id("abc_DEF-123"));
+        assert!(is_valid_session_id(&"a".repeat(MAX_SESSION_ID_CHARS)));
+        for bad in [
+            "",
+            "-rf",
+            "--resume",
+            "a b",
+            "a/b",
+            "../x",
+            "a\nb",
+            "a;b",
+            "é",
+            &"a".repeat(MAX_SESSION_ID_CHARS + 1),
+        ] {
+            assert!(!is_valid_session_id(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_terminal_error_is_one_bounded_line_without_controls() {
+        assert_eq!(
+            bound_terminal_error("\u{1b}[31mmodel x\u{1b}[0m not found\nAvailable:\n\t a\r\n b"),
+            Some("model x not found Available: a b".to_owned())
+        );
+        assert_eq!(bound_terminal_error(" \n\t "), None);
+        let long = bound_terminal_error(&"x".repeat(TERMINAL_ERROR_CHARS * 3)).unwrap_or_default();
+        assert_eq!(long.chars().count(), TERMINAL_ERROR_CHARS);
+        assert!(long.ends_with('…'), "a cut reason says it was cut");
+        let exact = "y".repeat(TERMINAL_ERROR_CHARS);
+        assert_eq!(bound_terminal_error(&exact), Some(exact));
+    }
+
+    #[test]
+    fn a_record_from_before_the_terminal_error_still_decodes() -> Result<(), serde_json::Error> {
+        // A persisted `WorkerRecord::activity` written by an earlier aftman has no such key.
+        let old = r#"{"assistant_text":"done","assistant_text_truncated":false,
+            "tool_calls":[],"tool_call_count":0,"failed_tool_count":0,"usage":null,
+            "aborted":null,"terminal_status":"success","unparsed_lines":0,"lines":3}"#;
+        let activity: StreamActivity = serde_json::from_str(old)?;
+        assert_eq!(activity.terminal_error, None);
+        assert_eq!(activity.backend_session_id, None);
+        assert_eq!(activity.terminal_status.as_deref(), Some("success"));
+        // And one without a reason writes no key, so the record reads as it did before.
+        let written = serde_json::to_string(&activity)?;
+        assert!(!written.contains("terminal_error"), "{written}");
+        assert!(!written.contains("backend_session_id"), "{written}");
+        Ok(())
+    }
 
     #[test]
     fn tool_calls_are_counted_and_deduplicated_by_name() {

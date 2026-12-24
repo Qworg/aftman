@@ -1,0 +1,14 @@
+[   8] ensemble enabled=false margin=0.15000000596046448 unresolved=0
+[  10] selected StartWorker (1 invariants)
+[  17] ensemble enabled=false margin=0.15000000596046448 unresolved=0
+[  18] selected Continue (1 invariants)
+[  24] ensemble enabled=false margin=0.15000000596046448 unresolved=0
+[  25] selected Continue (1 invariants)
+[  31] ensemble enabled=false margin=0.15000000596046448 unresolved=0
+[  32] selected Continue (1 invariants)
+[  39] ensemble enabled=false margin=0.15000000596046448 unresolved=0
+[  41] selected StartWorker (0 invariants)
+[  48] ensemble enabled=false margin=0.15000000596046448 unresolved=0
+[  49] selected Continue (2 invariants)
+[  56] ensemble enabled=false margin=0.15000000596046448 unresolved=0
+[  58] selected Finish (1 invariants)

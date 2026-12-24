@@ -253,8 +253,8 @@ pub struct RunArgs {
     pub effort: Option<String>,
 
     /// Prefer a live-input mode where the backend has one (currently only pi, as
-    /// `pi --mode rpc`). That mode has no recorded fixture, so it is refused until
-    /// `aftman doctor --probe-workers` has verified it against the installed pi.
+    /// `pi --mode rpc`). That mode is refused until `aftman doctor --probe-workers` has
+    /// verified it against the installed pi.
     #[arg(long)]
     pub steer: bool,
 
@@ -276,6 +276,14 @@ pub struct RunArgs {
     /// `[ensemble]` table of config.toml (its other keys still apply); never turns it off.
     #[arg(long)]
     pub ensemble: bool,
+
+    /// On a retry, continue the session of the worker it replaces (claude `--resume`, agy
+    /// `--conversation`) instead of starting a fresh one, and send it a new turn saying why.
+    /// Off by default: a retry with the whole earlier context tends to repeat the same
+    /// mistake. Turns on `[workers] resume_on_retry` of config.toml for this run; never
+    /// turns it off.
+    #[arg(long)]
+    pub resume_on_retry: bool,
 
     /// Use the offline simulated decision model instead of the real provider.
     ///
@@ -435,6 +443,7 @@ impl RunArgs {
             model: self.model.clone(),
             verify: Some(self.verify.clone()),
             ensemble: self.ensemble,
+            resume_on_retry: self.resume_on_retry,
             simulate_model: self.simulate_model,
             env: self.forwarded_environment(env)?,
         };
@@ -530,6 +539,7 @@ impl DemoArgs {
             model: None,
             verify: "when-asked".to_owned(),
             ensemble: false,
+            resume_on_retry: false,
             simulate_model: true,
             // The demo forwards nothing: it runs the simulated worker, which has no
             // toolchain to find.
@@ -767,6 +777,7 @@ mod forwarded_env_tests {
             model: None,
             verify: "when-asked".to_owned(),
             ensemble: false,
+            resume_on_retry: false,
             simulate_model: true,
             pass_env: pass_env.iter().map(|s| (*s).to_owned()).collect(),
         }

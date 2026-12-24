@@ -313,6 +313,10 @@ pub struct WorkerActivityExcerpt {
     pub cost_usd: Option<f64>,
     /// The backend's own terminal status, where it reports one.
     pub terminal_status: Option<String>,
+    /// The backend's own reason for failing, where it gave one: its claim, bounded to one line
+    /// of [`crate::activity::TERMINAL_ERROR_CHARS`]. Defaulted, so an older excerpt decodes.
+    #[serde(default)]
+    pub terminal_error: Option<String>,
     pub aborted: Option<bool>,
     /// Lines that did not parse, and the total. A stream that is mostly unparsed means the
     /// backend's format moved, which is worth saying rather than showing an empty activity
@@ -333,13 +337,25 @@ impl WorkerActivityExcerpt {
             tool_names: names
                 .iter()
                 .take(MAX_ACTIVITY_TOOL_NAMES)
-                .map(|name| (*name).to_owned())
+                // Bounded again: the names in a record are not trusted to be.
+                .map(|name| crate::activity::bound_tool_name(name))
                 .collect(),
             calls_truncated: activity.calls_truncated(),
             input_tokens: activity.usage.and_then(|usage| usage.input_tokens),
             output_tokens: activity.usage.and_then(|usage| usage.output_tokens),
             cost_usd: activity.usage.and_then(|usage| usage.cost_usd),
-            terminal_status: activity.terminal_status.clone(),
+            // Bounded here too: a status is a short word or a placeholder, whatever the
+            // record says.
+            terminal_status: activity
+                .terminal_status
+                .as_deref()
+                .map(crate::activity::bound_terminal_status),
+            // Bounded again here, not trusted from the record: this is the line that hands it
+            // to a model, and a record can come from anywhere a snapshot can.
+            terminal_error: activity
+                .terminal_error
+                .as_deref()
+                .and_then(crate::activity::bound_terminal_error),
             aborted: activity.aborted,
             unparsed_lines: activity.unparsed_lines,
             lines: activity.lines,
@@ -469,6 +485,7 @@ impl Observation {
                             "output_tokens": a.output_tokens,
                             "cost_usd": a.cost_usd,
                             "terminal_status": a.terminal_status,
+                            "terminal_error": a.terminal_error,
                             "aborted": a.aborted,
                             "unparsed_lines": a.unparsed_lines,
                             "lines": a.lines,
@@ -1332,6 +1349,101 @@ mod worker_evidence_tests {
     }
 
     #[test]
+    fn state_for_carries_the_backend_s_own_failure_reason_bounded() {
+        // What the backend said went wrong is evidence a model can use: "the model does not
+        // exist" and "the turn timed out" call for different directives.
+        let activity = StreamActivity {
+            terminal_status: Some("ERROR".into()),
+            terminal_error: Some(format!(
+                "print_timeout: partial\n\u{1b}[31m{}",
+                "x".repeat(crate::activity::TERMINAL_ERROR_CHARS * 2)
+            )),
+            ..StreamActivity::default()
+        };
+        let mut o = observation(None);
+        o.activity = Some(WorkerActivityExcerpt::from_activity(&activity));
+        let state = o.state_for(&providers());
+        let reason = state["worker_activity"]["terminal_error"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(reason.starts_with("print_timeout: partial x"), "{reason:?}");
+        assert!(!reason.contains('\n') && !reason.contains('\u{1b}'));
+        assert_eq!(
+            reason.chars().count(),
+            crate::activity::TERMINAL_ERROR_CHARS,
+            "a record is re-bounded on its way to a model"
+        );
+
+        // No reason is a null, not a missing key.
+        let mut quiet = observation(None);
+        quiet.activity = Some(WorkerActivityExcerpt::default());
+        let state = quiet.state_for(&providers());
+        assert_eq!(
+            state["worker_activity"]["terminal_error"],
+            serde_json::Value::Null
+        );
+        assert!(
+            state["worker_activity"]
+                .as_object()
+                .is_some_and(|a| a.contains_key("terminal_error"))
+        );
+    }
+
+    #[test]
+    fn tool_names_are_bounded_on_their_way_to_a_model() {
+        let activity = StreamActivity {
+            tool_calls: vec![ToolCall {
+                name: format!("read\n\u{1b}[2J{}", "z".repeat(500)),
+                failed: false,
+            }],
+            ..StreamActivity::default()
+        };
+        let excerpt = WorkerActivityExcerpt::from_activity(&activity);
+        let name = &excerpt.tool_names[0];
+        assert!(name.starts_with("read z"), "{name:?}");
+        assert_eq!(name.chars().count(), crate::activity::TOOL_NAME_CHARS);
+    }
+
+    #[test]
+    fn the_terminal_status_is_bounded_on_its_way_to_a_model() {
+        // A record can come from anywhere a snapshot can: the projection does not trust it.
+        let activity = StreamActivity {
+            terminal_status: Some("y".repeat(200_000)),
+            ..StreamActivity::default()
+        };
+        let excerpt = WorkerActivityExcerpt::from_activity(&activity);
+        assert_eq!(
+            excerpt.terminal_status.as_deref(),
+            Some(crate::activity::UNRECOGNIZED_STATUS)
+        );
+        let activity = StreamActivity {
+            terminal_status: Some("error_max_turns".into()),
+            ..StreamActivity::default()
+        };
+        let excerpt = WorkerActivityExcerpt::from_activity(&activity);
+        assert_eq!(excerpt.terminal_status.as_deref(), Some("error_max_turns"));
+    }
+
+    #[test]
+    fn the_backend_session_id_never_reaches_a_model() {
+        // It is what a later resume hands back to the CLI: supervisor bookkeeping, not
+        // evidence, and nothing a check needs to judge a worker.
+        let id = "sess-0123456789abcdef";
+        let activity = StreamActivity {
+            backend_session_id: Some(id.into()),
+            terminal_status: Some("success".into()),
+            lines: 4,
+            ..StreamActivity::default()
+        };
+        let mut o = observation(None);
+        o.activity = Some(WorkerActivityExcerpt::from_activity(&activity));
+        let state = o.state_for(&providers()).to_string();
+        assert!(state.contains("\"terminal_status\":\"success\""), "{state}");
+        assert!(!state.contains(id), "{state}");
+        assert!(!o.content_digest_view().to_string().contains(id));
+    }
+
+    #[test]
     fn state_for_carries_the_observation_note() {
         // The point of #9: a failed observation must be visible to the model, not only in a
         // log. Empty git evidence and a clean tree are otherwise the same state.
@@ -1374,6 +1486,7 @@ mod worker_evidence_tests {
             ..StreamActivity::default()
         };
         let excerpt = WorkerActivityExcerpt::from_activity(&activity);
+        assert_eq!(excerpt.terminal_error, None);
         assert_eq!(excerpt.input_tokens, Some(137));
         assert_eq!(excerpt.output_tokens, Some(2));
         assert_eq!(excerpt.terminal_status.as_deref(), Some("success"));

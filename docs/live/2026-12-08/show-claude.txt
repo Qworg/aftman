@@ -1,0 +1,35 @@
+run id      01a25895-2250-7531-8d84-a20cf5a54d83
+created     2026-12-09 2:14:58.384355785 +00:00:00
+repo        ~/Development/aftman/target/live-repo
+status      needs_human
+worker      claude
+last seq    42
+job         In calc.py add a function multiply(a, b) that returns the product of a and b, with a docstring like add has. Add a unit test for it in test_calc.py covering a positive, a zero and a negative case. Run…
+posture     permissions sandboxed, external sandbox false, steering unsupported
+retries     resume on retry off
+directive   Escalate (worker limit reached before completion)
+
+open escalation 01a25895-8f3b-76db-8b16-fba622ee31de (check)
+  The worker budget is exhausted and the job does not look complete.
+  answer: aftman answer 01a25895-2250-7531-8d84-a20cf5a54d83 01a25895-8f3b-76db-8b16-fba622ee31de "<guidance>"   (or --accept --recheck --stop --claim-complete)
+
+timeline
+  > [   2] STATE_CHANGED: -> routing
+  > [   4] STATE_CHANGED: -> running
+  > [   5] STATE_CHANGED: -> assessing
+  * [  10] DIRECTIVE_SELECTED: StartWorker
+          reason: meaningful implementation work remains
+  > [  12] STATE_CHANGED: -> running
+  > [  15] STATE_CHANGED: -> assessing
+  * [  20] DIRECTIVE_SELECTED: StartWorker
+          reason: meaningful implementation work remains
+  > [  22] STATE_CHANGED: -> running
+  > [  25] STATE_CHANGED: -> assessing
+  * [  30] DIRECTIVE_SELECTED: StartWorker
+          reason: meaningful implementation work remains
+  > [  32] STATE_CHANGED: -> running
+  > [  35] STATE_CHANGED: -> assessing
+  * [  40] DIRECTIVE_SELECTED: Escalate
+          reason: worker limit reached before completion
+  ? [  41] ESCALATION_RAISED
+  > [  42] STATE_CHANGED: -> needs_human

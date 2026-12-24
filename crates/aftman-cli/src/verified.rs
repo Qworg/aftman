@@ -1,12 +1,14 @@
 //! Launch shapes a live probe has verified on this machine.
 //!
 //! A backend is trusted to speak the format aftman decodes when a recording of its real output
-//! is in `crates/aftman-workers/tests/fixtures/`. One launch shape has no recording yet:
-//! `pi --mode rpc`, which `--steer` selects. Until it does, that shape is **gated behind
-//! `aftman doctor --probe-workers`** (`docs/04-workers.md` §12): the probe runs one RPC turn
-//! against the installed `pi`, and only a turn that decodes, settles, and exits cleanly when its
-//! input closes is written down here, with the executable's path, its version and aftman's
-//! version.
+//! is in `crates/aftman-workers/tests/fixtures/`. One launch shape needs more than that:
+//! `pi --mode rpc`, which `--steer` selects. A supervised session depends on the installed `pi`
+//! settling and then exiting when its input closes, which a recording of one pi version
+//! (`pi/rpc-steer.jsonl`, pi 1.8.0) cannot vouch for on another machine. That shape is
+//! therefore **gated behind `aftman doctor --probe-workers`** (`docs/04-workers.md` §12): the
+//! probe runs one RPC turn against the installed `pi`, and only a turn that decodes, settles,
+//! and exits cleanly when its input closes is written down here, with the executable's path,
+//! its version and aftman's version.
 //!
 //! "The installed `pi`" is the file a run would execute: `pi` resolved against the **run's own
 //! worker environment** (the client's forwarded `PATH`, not the daemon's). A run is refused
@@ -16,7 +18,7 @@
 //! The record is `<state dir>/verified-streams.json`, `0600`. It is the supervisor's own file
 //! in its own private directory; an unreadable or malformed one is treated as no record at all.
 
-use std::io::{BufRead as _, Read as _};
+use std::io::Read as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -33,7 +35,7 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most of a version line that is kept.
 const MAX_VERSION_CHARS: usize = 200;
 
-/// A launch shape with no recorded fixture, which a live probe can unlock.
+/// A launch shape a live probe must verify on this machine before a run may use it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shape {
     /// `pi --mode rpc`, selected by `--worker pi --steer`.
@@ -72,15 +74,69 @@ fn path(data_dir: &Path) -> PathBuf {
     data_dir.join(FILE)
 }
 
-fn load(data_dir: &Path) -> Option<Record> {
-    let file = std::fs::OpenOptions::new()
+/// The record as an earlier aftman wrote it, before it named the executable it verified
+/// (commit 5201bbf). Read only to tell the operator why their probe no longer counts.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyRecord {
+    streams: Vec<LegacyEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyEntry {
+    shape: String,
+    // Part of the format being recognised; never used.
+    #[serde(rename = "cli_version")]
+    _cli_version: String,
+    #[serde(rename = "aftman")]
+    _aftman: String,
+}
+
+/// What is at the record's path.
+enum Loaded {
+    /// A record in the current format.
+    Current(Record),
+    /// A record in the format an earlier aftman wrote, which cannot be honoured.
+    Legacy(LegacyRecord),
+    /// Nothing, or nothing readable: treated as no record at all.
+    Absent,
+}
+
+fn read_record(data_dir: &Path) -> Loaded {
+    let Ok(file) = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
         .open(path(data_dir))
-        .ok()?;
+    else {
+        return Loaded::Absent;
+    };
     let mut text = String::new();
-    file.take(MAX_FILE_BYTES).read_to_string(&mut text).ok()?;
-    serde_json::from_str(&text).ok()
+    if file.take(MAX_FILE_BYTES).read_to_string(&mut text).is_err() {
+        return Loaded::Absent;
+    }
+    if let Ok(record) = serde_json::from_str(&text) {
+        return Loaded::Current(record);
+    }
+    serde_json::from_str(&text).map_or(Loaded::Absent, Loaded::Legacy)
+}
+
+fn load(data_dir: &Path) -> Option<Record> {
+    match read_record(data_dir) {
+        Loaded::Current(record) => Some(record),
+        Loaded::Legacy(_) | Loaded::Absent => None,
+    }
+}
+
+/// Whether the record holds a probe of `shape` in a format this aftman no longer reads.
+fn probed_in_an_older_format(data_dir: &Path, shape: Shape) -> bool {
+    match read_record(data_dir) {
+        Loaded::Legacy(record) => record
+            .streams
+            .iter()
+            .any(|entry| entry.shape == shape.as_str()),
+        Loaded::Current(_) | Loaded::Absent => false,
+    }
 }
 
 /// What a probe by this aftman verified for `shape`, if anything.
@@ -144,12 +200,19 @@ pub fn record(
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
     #[error(
-        "`--steer` drives `pi --mode rpc`, whose output has no recorded fixture, so aftman will \
-         not supervise it until a live probe has verified it on this machine. Run `aftman \
+        "`--steer` drives `pi --mode rpc`, which aftman will not supervise until a live probe \
+         has verified it against the pi on this machine. Run `aftman \
          doctor --probe-workers` (one trivial turn, at the agent's usual cost) from the shell \
          you start runs from, then retry. Without `--steer`, pi runs one-shot and needs no probe"
     )]
     NeverProbed,
+    #[error(
+        "`--steer` drives `pi --mode rpc`. A probe was recorded on this machine, but by an \
+         earlier aftman, and the record's format has changed since: it does not say which `pi` \
+         executable was verified, so it cannot be honoured. Run `aftman doctor \
+         --probe-workers` again from the shell you start runs from, then retry"
+    )]
+    FormatChanged,
     #[error(
         "`--steer` drives `pi --mode rpc`, but there is no `pi` on this run's PATH, so there is \
          nothing to compare with the one `aftman doctor --probe-workers` verified ({verified})"
@@ -190,6 +253,11 @@ pub fn require(
     installed: impl FnOnce(&Path) -> Option<String>,
 ) -> Result<Entry, Refusal> {
     let Some(entry) = verified(data_dir, shape) else {
+        // A probe the operator did run must not read as one they never ran: the remedy is the
+        // same, but "never probed" sends them looking for a mistake that is not there.
+        if probed_in_an_older_format(data_dir, shape) {
+            return Err(Refusal::FormatChanged);
+        }
         return Err(Refusal::NeverProbed);
     };
     let Some(found) = found() else {
@@ -259,6 +327,14 @@ pub fn resolve(program: &str, environment: &[(String, String)]) -> Option<PathBu
 /// background child still holding its stdout can hold a run start.
 #[must_use]
 pub fn installed_version(program: &Path, extra_env: &[(String, String)]) -> Option<String> {
+    version_within(program, extra_env, VERSION_TIMEOUT)
+}
+
+fn version_within(
+    program: &Path,
+    extra_env: &[(String, String)],
+    deadline: Duration,
+) -> Option<String> {
     let mut child = std::process::Command::new(program)
         .arg("--version")
         .env_clear()
@@ -269,20 +345,10 @@ pub fn installed_version(program: &Path, extra_env: &[(String, String)]) -> Opti
         .process_group(0)
         .spawn()
         .ok()?;
-    let stdout = child.stdout.take()?;
-    let (sender, receiver) = std::sync::mpsc::channel();
-    // The read is on its own thread so the deadline covers it: a pipe stays open for as long
-    // as any process holding it lives, not only the CLI itself.
-    std::thread::spawn(move || {
-        let mut lines = std::io::BufReader::new(stdout.take(MAX_FILE_BYTES)).lines();
-        let first: Option<String> = lines.find_map(|line| {
-            let line = line.ok()?;
-            let line = line.trim();
-            (!line.is_empty()).then(|| line.chars().take(MAX_VERSION_CHARS).collect())
-        });
-        let _ = sender.send(first);
-    });
-    let version = receiver.recv_timeout(VERSION_TIMEOUT).ok().flatten();
+    let version = child
+        .stdout
+        .take()
+        .and_then(|stdout| first_line_within(stdout, deadline));
     // The leader is not yet reaped, so its pid — the group id — cannot have been reused.
     if let Ok(pid) = i32::try_from(child.id()) {
         let _ = nix::sys::signal::killpg(
@@ -292,6 +358,62 @@ pub fn installed_version(program: &Path, extra_env: &[(String, String)]) -> Opti
     }
     let _ = child.wait();
     version
+}
+
+/// The first non-empty line of `stdout`, waiting at most `deadline` for it.
+///
+/// Read on the calling thread, with every wait bounded by `poll`, and the pipe is closed when
+/// this returns. A pipe stays open for as long as any process holding it lives, and a
+/// descendant that left the CLI's group with `setsid` survives the group kill: a blocking read
+/// on a thread of its own (an earlier revision) met the deadline but left that thread parked on
+/// the pipe until the descendant exited — one leaked thread per run start.
+fn first_line_within(mut stdout: std::process::ChildStdout, deadline: Duration) -> Option<String> {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    use std::os::fd::AsFd as _;
+
+    let until = std::time::Instant::now() + deadline;
+    let mut pending: Vec<u8> = Vec::new();
+    let mut consumed: u64 = 0;
+    let mut chunk = [0u8; 4096];
+    loop {
+        while let Some(end) = pending.iter().position(|&byte| byte == b'\n') {
+            let line: Vec<u8> = pending.drain(..=end).collect();
+            if let Some(version) = version_line(&line) {
+                return Some(version);
+            }
+        }
+        if consumed >= MAX_FILE_BYTES {
+            return None;
+        }
+        let left = until.checked_duration_since(std::time::Instant::now())?;
+        let timeout = PollTimeout::try_from(left).unwrap_or(PollTimeout::MAX);
+        let mut fds = [PollFd::new(stdout.as_fd(), PollFlags::POLLIN)];
+        match poll(&mut fds, timeout) {
+            // The deadline passed with nothing to read.
+            Ok(0) => return None,
+            Ok(_) => {}
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => return None,
+        }
+        // Readable (or hung up), so this read does not block.
+        match stdout.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                consumed += read as u64;
+                pending.extend_from_slice(&chunk[..read]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    // End of output: a last line without a newline still counts.
+    version_line(&pending)
+}
+
+/// A version line, trimmed and bounded; `None` for a blank or non-UTF-8 line.
+fn version_line(line: &[u8]) -> Option<String> {
+    let line = std::str::from_utf8(line).ok()?.trim();
+    (!line.is_empty()).then(|| line.chars().take(MAX_VERSION_CHARS).collect())
 }
 
 #[cfg(test)]
@@ -390,6 +512,39 @@ mod tests {
             ),
         )?;
         assert_eq!(verified(dir.path(), Shape::PiRpc), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_record_in_the_format_before_cli_path_asks_for_the_probe_again() -> TestResult {
+        // The format commit 5201bbf wrote: no `cli_path`. It cannot be honoured — it does not
+        // say which file was verified — but the operator did run the probe, and being told
+        // they never had sends them looking for a mistake that is not there.
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join(FILE),
+            format!(
+                r#"{{"streams":[{{"shape":"pi-rpc","cli_version":"1.5.0","aftman":"{}"}}]}}"#,
+                env!("CARGO_PKG_VERSION")
+            ),
+        )?;
+        assert_eq!(verified(dir.path(), Shape::PiRpc), None);
+        let refused = require(
+            dir.path(),
+            Shape::PiRpc,
+            || panic!("an unusable record: nothing is looked up"),
+            |_| panic!("an unusable record: the installed CLI must not be run"),
+        );
+        assert_eq!(refused, Err(Refusal::FormatChanged));
+        let message = Refusal::FormatChanged.to_string();
+        assert!(message.contains("format has changed"), "{message}");
+        assert!(
+            message.contains("aftman doctor --probe-workers"),
+            "{message}"
+        );
+        // Probing again replaces it with a record this aftman reads.
+        record(dir.path(), Shape::PiRpc, Path::new(PI), "1.5.0")?;
+        assert!(verified(dir.path(), Shape::PiRpc).is_some());
         Ok(())
     }
 
@@ -520,6 +675,47 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(installed_version(&program, &[]), None);
         assert!(started.elapsed() < std::time::Duration::from_secs(15));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nothing_is_left_reading_after_the_deadline() -> TestResult {
+        // A descendant that left the CLI's process group with `setsid` survives the group
+        // kill and keeps stdout open. The answer is still "unknown" at the deadline; what must
+        // not survive is a reader still holding the pipe — a leaked thread, one per run start.
+        // The descendant writes after the deadline: to a pipe someone still reads, the write
+        // succeeds; to one nobody holds, it fails with EPIPE.
+        let dir = tempfile::tempdir()?;
+        let marker = dir.path().join("late-write");
+        let program = script(
+            dir.path(),
+            "pi",
+            &format!(
+                "setsid sh -c 'trap \"\" PIPE; sleep 2; if /bin/echo late 2>/dev/null; then \
+                 echo held > \"$0\"; else echo closed > \"$0\"; fi' '{}' &\nsleep 60",
+                marker.display()
+            ),
+        )?;
+        assert_eq!(
+            super::version_within(&program, &[], std::time::Duration::from_secs(1)),
+            None
+        );
+        let mut seen = String::new();
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&marker)
+                && !text.is_empty()
+            {
+                seen = text;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(
+            seen.trim(),
+            "closed",
+            "something still held the CLI's stdout after the deadline"
+        );
         Ok(())
     }
 }

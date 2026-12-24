@@ -587,14 +587,18 @@ work that turns "the command line launches" into "the output is understood":
 | Work | Crate |
 | --- | --- |
 | Record real CLI output for each backend into `tests/fixtures/`; parse the recording, not a guess | `aftman-workers` |
-| ~~First recordings: `pi/one-shot`, `agy/print`, `claude/print`~~ — **done**, with the decoder wired into the stdout pipe; a *failed* run per backend and a `pi --mode rpc` session remain | `aftman-workers` |
-| `agy` hardening: `--print-timeout`, stream-json event coverage | `aftman-workers` |
-| `claude` hardening: stream-json schema, `--json-schema` verifier output, `--resume` continuity | `aftman-workers` |
+| ~~First recordings: `pi/one-shot`, `agy/print`, `claude/print`~~ — **done**, with the decoder wired into the stdout pipe | `aftman-workers` |
+| ~~A *failed* run per backend, and a `pi --mode rpc` session~~ — **recorded 2026-12-08** (pi 1.8.0, agy 1.5.25, claude 2.1.340), with resumed sessions for `agy` and `claude`, and parsed by the decoder tests (doc 04 §12). `--steer` stays gated by the per-machine probe | `aftman-workers` |
+| `agy` hardening: ~~`--print-timeout`~~ — **built**: every `agy` worker gets the worker timeout less a tenth (at most 30 s), so the CLI ends the turn and says `print_timeout` before the supervisor would kill it (doc 04 §4); stream-json event coverage | `aftman-workers` |
+| `claude` hardening: stream-json schema, `--json-schema` verifier output, ~~`--resume` continuity~~ — **built** as `--resume-on-retry` (default off), for `claude` (`--resume`) and `agy` (`--conversation`): a `Retry`'s coding worker continues the session of the worker it replaces and is sent a new turn, not the mission again; the record and `WorkerStarted` say whether it resumed and from which worker, or why not (doc 04 §2.1) | `aftman-workers`, `aftman-daemon` |
 | Verifier mission for all three, using `--json-schema` → `EvidenceResult` | `aftman-workers` |
+| ~~`Steer` on `claude`/`agy` degrades to stop-then-resume-with-guidance~~ — **built** without a policy decision change: policy already stops a worker it cannot steer (with the steer's reason) and then retries it; under `--resume-on-retry` the retry resumes that session and its turn carries the stop's reason as guidance. Only `retry-stopped`'s wording changed ("with a fresh agent" was no longer always true). A declarative `propose = "steer"` rule is still suppressed, not degraded (doc 04 §2, §2.1; doc 05 §6.5) | `aftman-daemon`, `aftman-core` |
+| ~~Verifier sessions do not persist~~ — **built**: a `claude` verifier runs `--no-session-persistence`; `agy` has no such flag, and doc 04 §5 says so | `aftman-workers` |
 | ~~Verifier-mutation detection (diff the tree before/after)~~ — **built**: a working-tree fingerprint before and after each verifier; a difference is `verifier_mutated_repo` and the verifier has not completed (doc 04 §6) | `aftman-daemon` |
 | Per-backend permission mapping (§8.1) implemented and tested, including the `pi` refusal path | `aftman-workers` |
 | ~~Update the §1 matrix with verified versions; `doctor --probe` gating for unverified backends~~ — **built**: the matrix carries the 2026-10-20 versions, and `pi --mode rpc` (`--steer`), the one shape with no recording, is refused until `doctor --probe-workers` verifies it against the installed pi (doc 04 §12). The probe found that nothing ended an RPC session: it waits for stdin to close, and aftman never closed it, so a `--steer` run could end only at `worker_timeout`. It now closes stdin at `agent_settled` | docs, `aftman-cli` |
 | ~~Preflight for a live run: versions, `--help` flag drift, repository check, and a one-turn worker probe~~ — **built**; the records it produces are still owed, see [10-live-validation.md](10-live-validation.md) | `aftman-cli` |
+| `pi --mode rpc` follow-ups, so `--steer` is safe to use daily. Done so far: a probe record in the format an earlier aftman wrote is refused as "format changed, re-run the probe", not as "never probed"; reading a CLI's `--version` no longer leaves a thread parked on a pipe a `setsid` descendant holds; a session stopped for a timeout or a cancellation is sent pi's `abort` and its input closed, as doc 04 §3.2 always said, rather than `SIGINT`; a session that does not exit within 10 s of its input closing has its group ended rather than holding the run until `worker_timeout`; an extension's dialog (`select`/`confirm`/`input`/`editor`), which blocks the session until answered, is cancelled with pi's documented response and logged, at most 32 per session; a steer carries an id and waits for pi's answer, so one pi queued after the agent settled is `Rejected`, not `Queued`, and guidance left in pi's queue at the settle is logged as undelivered | `aftman-workers`, `aftman-cli` |
 
 **Exit criteria:** each backend parses its recorded fixture; a backend whose stream schema is not
 fixture-verified stays gated behind `doctor --probe`; `mode = "sandboxed"` with `--worker pi` fails
@@ -699,6 +703,18 @@ request of `jev-latest` — the first measurement of the hypothesis the architec
 the risk register had only assumed. `doctor --probe-workers` parsed a stream from all three CLIs. A
 supervised run of `pi` created the file it was asked to create, and the supervisor ran a verifier
 and escalated when the working tree still did not match "change nothing else".
+
+**A third live validation (2026-12-08) finished runs for the first time** — after the backend
+work on branch `m8-backend-unlock` (live recordings, decoder fixes, the pi RPC follow-ups, `agy
+--print-timeout`, `--resume-on-retry`). Jev answered in 218 ms (`jev-1.14.0`); pi 1.8.0, agy 1.5.27
+and claude 2.1.340 parsed, and the `pi rpc` turn verified, unlocking `--steer`. On a job with a
+test suite, `pi --steer` finished with one worker and `agy` finished after a confirming second
+worker. Two findings are about policy and posture rather than backends, and are open decisions
+([live/2026-12-08/NOTES.md](live/2026-12-08/NOTES.md)): `claude` under `sandboxed` is denied every
+shell command, so it cannot run the tests it is asked to run and the run escalates at the worker
+limit; and a job in a repository with no tests cannot finish under the ported thresholds, because
+`Finish` requires `tests_sufficient` and an in-band `needs_verification` proposes no verifier, so
+`work-remains` restarts workers until a person is asked.
 
 **A second live validation (2026-10-20) found a fourth fault, in the decoder.** All three
 CLIs parsed (pi 1.3.0, agy 1.4.2, claude 2.1.299), Jev answered in 260 ms, and a supervised run

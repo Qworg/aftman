@@ -65,6 +65,13 @@ same `StreamDecoder` a supervised run uses, and reports whether the stream parse
 
 - `stream parsed` — the installed CLI still speaks the format aftman decodes. This is the check
   fixtures cannot make.
+- `FAILED: the stream parsed, and the CLI reported that the turn failed: <reason>` — the CLI said
+  in its own stream that the turn failed, and `<reason>` is its own (`claude`'s `result` when
+  `is_error`, `agy`'s `result.error`, `pi`'s `errorMessage`; bounded, one line — see
+  `docs/04-workers.md` §3.1). Checked before `EMPTY`, because a failed turn usually also said
+  nothing and the reason is the useful part — `EMPTY` used to hide it — and before `stream
+  parsed`, because a turn that spoke and then failed did not work. For the `pi rpc` turn the
+  reason follows the `FAILED` line as `pi's own reason: …`.
 - `EMPTY: the stream parsed, but it carried no prose, no tool calls and no tokens` — the CLI is
   installed and **not working**, which is a different failure from drift and a worse one, because
   the stream looked fine. Check the model and the login. This verdict exists because a broken `pi`
@@ -74,9 +81,11 @@ same `StreamDecoder` a supervised run uses, and reports whether the stream parse
 - `DRIFT: N line(s), M unparsed` — it produced output aftman cannot read. Same treatment as step 0.
 
 If `pi` is installed, the probe then runs one **`pi rpc`** turn: `pi --mode rpc`, the session
-`--steer` drives. It is the one launch shape with no recorded fixture, so this turn is what stands
-in for one. It passes only if the stream decodes, says `agent_settled` (not aborted), and the
-process exits 0 within 15 s of its input closing — what a supervised session depends on. A pass is
+`--steer` drives. A recording of it exists (`pi/rpc-steer.jsonl`, pi 1.8.0), but a supervised
+session depends on the installed pi settling and exiting when its input closes, so this turn is
+what unlocks `--steer` on the machine. It passes only if the stream decodes, says `agent_settled` (not aborted), and the
+process exits 0 within 10 s of its input closing — the close grace a run allows
+(`DEFAULT_CLOSE_GRACE`, `docs/04-workers.md` §3.2), and what a supervised session depends on. A pass is
 written to `<state dir>/verified-streams.json` with the `pi` executable's absolute path, its
 version and the aftman version, and `run --steer` is refused unless the run's own `PATH` finds
 that same file at that same version (`docs/04-workers.md` §12). Run the probe from the shell you

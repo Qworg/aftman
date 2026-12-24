@@ -23,9 +23,9 @@ pub trait Worker: Send + Sync {
 
 | Backend | Selection | Transport | Live steering | Non-interactive permissions | Verified against |
 | --- | --- | --- | --- | --- | --- |
-| `pi` | `--worker pi` | `pi --print --mode json` (one-shot) or `pi --mode rpc` (steerable) | **Yes** (RPC), gated behind `doctor --probe-workers` — see §12 | no sandbox flag — see §8.1 | pi 1.3.0 (one-shot); RPC unrecorded |
-| `agy` | `--worker agy` | `agy --print="…" --output-format stream-json` | No | `--sandbox` | agy 1.4.2 |
-| `claude` | `--worker claude` | `claude -p --output-format stream-json` | No (resume only) | `--permission-mode` / `--permission-prompts` | claude 2.1.299 |
+| `pi` | `--worker pi` | `pi --print --mode json` (one-shot) or `pi --mode rpc` (steerable) | **Yes** (RPC), gated behind `doctor --probe-workers` — see §12 | no sandbox flag — see §8.1 | pi 1.3.0 and 1.8.0 (one-shot); pi 1.8.0 (RPC, with a steer) |
+| `agy` | `--worker agy` | `agy --print="…" --output-format stream-json` | No | `--sandbox` | agy 1.4.2; agy 1.5.25 (failed runs, `--conversation` resume) |
+| `claude` | `--worker claude` | `claude -p --output-format stream-json` | No (resume only) | `--permission-mode` / `--permission-prompts` | claude 2.1.299; claude 2.1.340 (a failed run, `--resume`) |
 | `generic` | `--worker generic --cmd …` | operator-supplied argv template | No | operator's responsibility | — |
 | `herdr-pane` | `--worker herdr:pane` | drives a herdr pane + recognized agent | **Yes** (`agent prompt`) | inherits the pane's agent | herdr 0.8.2 |
 | `simulated` | tests / `aftman demo` | in-process | Yes (synthetic) | n/a | — |
@@ -34,10 +34,17 @@ pub trait Worker: Send + Sync {
 is a startup error with the exact binary name and an install hint, not a mid-run surprise.
 
 Versions verified on 2026-10-20 by `aftman doctor --probe-workers` and a supervised live run
-(`docs/live/2026-10-20/`), one-shot modes only. `pi --mode rpc` has no recording and is verified
-per machine by the probe instead (§12).
+(`docs/live/2026-10-20/`), one-shot modes only. The later versions are those of the recordings made
+on 2026-12-08 (`crates/aftman-workers/tests/fixtures/README.md`): a failed run per backend, a
+resumed session for `agy` and `claude`, and a `pi --mode rpc` session with a steer. `pi --mode rpc`
+is still verified per machine by the probe before `--steer` may use it (§12).
+A third live validation on 2026-12-08 (`docs/live/2026-12-08/`) parsed pi 1.8.0, agy 1.5.27 and
+claude 2.1.340, verified `pi --mode rpc`, and finished supervised runs of `pi --steer` and `agy`;
+`claude` under `sandboxed` cannot run shell commands, so it cannot run a job's tests (§8.1).
 `aftman doctor` re-checks every flag these backends pass against the installed CLI's `--help`,
-deriving the list from the argv the backend builds, so drift shows up before a run does.
+deriving the list from the argv the backend builds — for a coding worker and for a verifier, so
+a flag only one of them passes is checked too (`backends::preflight_flags`) — so drift shows up
+before a run does.
 
 **`pi`'s model matters as much as its version.** One model answered with `content: []` and
 `"totalTokens": 0`: a well-formed stream containing no prose and no tool calls, so the worker "ran"
@@ -46,10 +53,15 @@ backend — `--model deepseek/deepseek-flash` was verified working against pi 1.
 default model worked too on 2026-10-20, so it is the *model* rather than the version that
 decides.
 
-**The agent's own tooling can write to the tree.** `pi`'s extension leaves a
-`.pi-lens-probe-home/` directory behind, so a job that says "change nothing else" can never
-complete in an environment where that extension is installed — the tree really did change, and
-the agent usually says so itself. This is a fact about the job, not a supervisor defect.
+**The agent's own tooling can write to the tree.** The live validations found a
+`.pi-lens-probe-home/` directory left in the repository after `pi` runs, so a job that said "change
+nothing else" could not complete — the tree really did change, and the agent usually said so
+itself. The root cause is the `pi-lens` extension: it redirects its log directory to
+`<cwd>/.pi-lens-probe-home` only when the working directory is under `os.tmpdir()`, or in a
+`.claude/worktrees/` worktree, or when `PILENS_PROBE=1` is set. It bit the live validations
+because they used throwaway repositories under `/tmp`; a repository elsewhere, with that variable
+unset, is not affected. Where it does apply it is a fact about the job and the agent's
+environment, not a supervisor defect.
 
 ## 2. One-shot vs. steerable
 
@@ -61,8 +73,102 @@ The distinction that matters is whether the agent can accept mid-turn input.
   and degrades to `stop`/`retry`. This is not a limitation to be papered over: an honest `False`
   is better than a `Steer` that silently does nothing.
 
+  Concretely, as built: the built-in rules that would steer (`core.worker-health:stuck` /
+  `:off-track`, `repository.instructions:drift`) propose `Stop` with the same reason instead
+  (`docs/05-responsibilities.md` §6.5); the run parks in `Stopped`; the next cycle
+  `core.completion:retry-stopped` proposes `Retry` ("retrying the stopped worker"). With
+  `--resume-on-retry` and a backend that can resume (`claude`, `agy`), that retry continues the
+  stopped worker's session and its new turn carries the `Stop`'s reason as guidance (§2.1) —
+  the "stop, then resume with guidance" of §5. Without it, the retry is a fresh worker with the
+  code mission. **No policy change was needed for this**: the decision (stop, then retry) is
+  policy's as before, and the runtime only carries out the `Retry` it selected. The one policy
+  edit is the wording of `retry-stopped`'s reason, which said "with a fresh agent" and is no
+  longer always true. A *declarative* rule with `propose = "steer"` is different: on a
+  non-steerable backend it is suppressed (`CapabilityUnavailable`, recorded in
+  `DIRECTIVE_SELECTED`), not turned into a `Stop` — policy will not stop a worker a rule author
+  only asked to steer.
+
 `aftman doctor` prints the matrix above for the configured backend so the operator knows what
 supervision they actually have.
+
+### 2.1 Resuming on a retry (`--resume-on-retry`)
+
+`claude` and `agy` keep a session that a later run of the CLI can continue (§4, §5). With
+`--resume-on-retry` (or `[workers] resume_on_retry = true` in `config.toml`; **off by default**,
+because a retry with the whole earlier context tends to repeat the same mistake;
+[07-surfaces.md §4](07-surfaces.md)), the coding worker a `Retry` starts continues the session of
+the worker it replaces.
+
+**Policy is unchanged.** Whether there is a retry is policy's decision, as before; the setting is
+read only by the runtime, when it executes the `Retry` policy selected, and it changes *how* the
+new worker starts, never whether one does (`runtime::retry_session`, a pure function).
+
+**Which session.** The one of the worker the retry replaces — the run's most recent worker, after
+a superseded one has been stopped and reaped — and only if all of these hold, checked in this
+order, each failure recorded as the reason (`FreshStart`):
+
+| Reason a retry starts fresh | When |
+| --- | --- |
+| `disabled` | `--resume-on-retry` is off |
+| `backend_cannot_resume` | the backend keeps no session aftman can continue (`Worker::can_resume` is false: `pi`, which runs `--no-session`; `generic`; the simulation) |
+| `no_previous_worker` | nothing ran before the retry |
+| `previous_was_verifier` | the worker it replaces was a verifier. A verifier's session is never continued — it is not the coding session — and the coding session before it is not reached for either: that turn ended before the tree was judged |
+| `different_backend` | the worker it replaces ran on another backend |
+| `no_session_id` | that worker reported no session id `activity::is_valid_session_id` accepts (§5) |
+
+Sessions are never continued across runs: the candidates are one run's workers.
+
+**What the resumed worker is sent.** Not the code mission again: the session already holds the
+job and everything the previous turn did, and restating the task as if new invites the agent to
+start over as it did before. The mission is a new turn (`runtime::resume_mission`), stored
+verbatim like every mission:
+
+```text
+Your previous turn in this session has ended, and the supervisor is continuing the session
+with this one.
+
+Why: <the Retry's reason, one line, at most 500 characters>
+Guidance: the supervisor stopped your previous turn because: <the Stop's reason>. Take that
+into account in this one.
+
+The job has not changed; it is repeated below. Before you continue, look at the repository at
+<path> as it is now: do not assume that what your previous turn changed or ran is still in
+place, and do not repeat an approach that has not worked.
+
+## Job
+<the job, verbatim>
+
+## Worker contract
+You are being supervised. Report progress through normal tool use and output.
+Do not claim a test passed unless you ran it in this turn.
+```
+
+The opening line says the previous turn *has ended*, not that the supervisor ended it: a
+retry also follows a worker that finished or failed on its own. The `Guidance` line is there
+only when the directive applied just before the retry was a `Stop` **that ended the worker while
+it was running** (`runtime::resume_mission`'s `stopped_because`, from the loop's
+`stopped_running`): the worker's record went from running to `Stopped` in applying it. A `Stop`
+that found the worker already finished — policy decided from a view in which it was running —
+or found no worker at all ended no turn, and the line is left out rather than say it did. For a
+non-steerable backend that `Stop` is what a `Steer` became (§2), and its reason is the message
+the steer would have delivered. Both reasons are policy's own text (a rule's), never worker
+output, and each is flattened to one line and held to 500 characters. The contract says *turn*, not
+*session*: in a resumed session, an earlier turn's test run is in the agent's history and is not
+evidence about the tree now. A retry that starts fresh is sent the code mission (§3.3), as before.
+
+**How it is recorded.** `WorkerRecord::resume` and the `WorkerStarted` event's `resume` field carry
+a `RetryContinuity` for every coding worker a `Retry` starts — `resumed` with the worker it
+continued (`from`), or `fresh` with the reason — and are absent for every other worker. The
+backend's **session id is not recorded with it**: it is an argument for the CLI, not evidence. It
+lives only on the earlier worker's `activity` (never projected into anything a model sees, §5),
+reaches the new worker as `WorkerCtx::resume`, and is checked again by the argv builder before it
+becomes an argument (`backends::resume_id`), which also refuses one for a verifier.
+
+**Not verified live:** the recordings resume a session that ended normally. A worker policy
+stopped was interrupted mid-turn (`SIGINT`, then the group killed after the grace); whether each
+CLI resumes such a session cleanly is not recorded. If it does not, the resumed worker fails like
+any other, and a later retry of it starts fresh unless that failed worker reported a session id
+of its own.
 
 ## 3. `pi`
 
@@ -80,16 +186,51 @@ pi --print --mode json --no-session -- <mission>
   activity, token usage, and the final assistant text
   (`aftman_workers::output::StreamDecoder`), and the log gets the agent's words and tool names
   rather than the envelopes; it does **not** treat any field as trusted evidence. See §7.
+- `pi` reports usage on each assistant `message_end`, **per model request**, not as a running
+  total (the recorded 1.8.0 run's two requests: 18 538 then 196 input tokens), so the run's
+  tokens and cost are the sum over its messages. `claude` and `agy` put a total on their
+  `result`, but **not always the run's**: after a resume it is the session's. Recorded on
+  agy 1.5.25, `result.usage` is the conversation's total (a resumed run's result said 14 847
+  input tokens: the first run's 12 514 plus its own 2 333), so agy's run usage is the sum of its
+  finished steps' `usage`, which equals `result.usage` on a first turn; `result.usage` is used
+  only when no step reported any and `num_turns` is at most 1. Recorded on claude 2.1.340,
+  `result.usage` tokens are the run's but `total_cost_usd` is the session's, so the cost is the
+  sum of `model_usage_since_last_result[*].costUSD` (the first run's cost plus the resumed run's
+  is the total exactly); a claude without that field (2.1.293) gives only `total_cost_usd`,
+  which is the run's on a first run and the session's after a resume. The field present with
+  no `costUSD` in it — `{}` on a failed run (`claude/failed-bad-model.jsonl`) — is treated as
+  absent, so the total is used, never a sum of nothing (which as a float is `-0.0`).
 - The three structured backends agree on almost nothing. `pi` and `claude` envelope events under
   `type`; **`agy` uses `event`**. A decoder that assumed one key produces an empty activity
   summary for the other and reports a busy worker as quiet — a failure that looks like good news,
   which is why it is checked against recorded output rather than `--help` (§12 item 6).
 - The decoded summary is recorded on the worker (`WorkerRecord::activity`) and reaches the model as
-  `worker_activity`: tool-call and failure counts, the distinct tool names, tokens, cost, and the
-  backend's own terminal status. The **counts** are what make a loop visible — a worker repeating one
-  tool with identical results changes the count and nothing else — and they keep counting past the
-  retention cap, because a long failing run is exactly the one whose count matters. The summary is
-  published while the worker is still running, so a loop can be judged before the worker exits.
+  `worker_activity`: tool-call and failure counts, the distinct tool names, tokens, cost, the
+  backend's own terminal status, and its own reason for failing (`terminal_error`, below). The
+  status is a word, and is kept only as one: 1–64 characters of `[A-Za-z0-9_]` (every recorded
+  status is), otherwise `unrecognized` (`activity::bound_terminal_status`, applied by the decoder
+  and again by the projection). A tool name is the agent's text too: it is flattened to one line
+  with no control characters and at most 64 characters (`activity::bound_tool_name`) before it is
+  logged as `▸ <name>`, kept, or projected. The
+  **counts** are what make a loop visible — a worker repeating one tool with identical results
+  changes the count and nothing else — and they keep counting past the retention cap, because a
+  long failing run is exactly the one whose count matters. The summary is published while the
+  worker is still running, so a loop can be judged before the worker exits.
+- **The backend's own failure reason** is kept as `StreamActivity::terminal_error`, from every
+  structured backend: `claude`'s `result.result` when `is_error` (and the text of the synthetic
+  assistant message carrying an API error, which is the harness speaking and is *not* taken as
+  prose); `agy`'s `result.error` when `result.status` is `ERROR`, behind its `finished_reason`
+  (`print_timeout: …`) unless that says only `error` — and, when agy gave neither, the fixed
+  reason `agy reported status ERROR without a reason`, so a reasonless failure is not read as
+  none; and `pi`'s `errorMessage` on an assistant
+  message that stopped with `stopReason: "error"` (seen live as a provider's 429; no recording, so
+  its test derives the line from a recorded `message_end`), or its reason for refusing the
+  mission's `prompt` in RPC mode (§3.2). A later `pi` assistant message that stopped otherwise,
+  or a later `claude` `result` that is not `is_error`, clears it: the backend retried, and the
+  error was not the last word (its log line stays). It is the
+  backend's claim, bounded like any model-reachable text — control sequences removed, flattened to
+  one line, at most 500 characters (`activity::TERMINAL_ERROR_CHARS`), and bounded again where
+  the observation projects it — and is logged once as `✗ <backend> failed: <reason>`.
 - `--mode json` reserves stdout for protocol records, so anything not JSON on stdout is a
   diagnostic and is logged, not parsed.
 
@@ -99,8 +240,13 @@ pi --print --mode json --no-session -- <mission>
 pi --mode rpc --no-session
 ```
 
-**Gated** until `aftman doctor --probe-workers` has verified it on the machine: this shape has
-no recorded fixture yet (§12).
+**Gated** until `aftman doctor --probe-workers` has verified it on the machine (§12). The shape is
+recorded (`pi/rpc-steer.jsonl`, pi 1.8.0: the mission's `prompt`, a `steer` sent during the first
+tool call and answered `queued`, the steer delivered as a user message on the next turn, and
+`agent_settled`), and the decoder is tested on it; the probe is what checks the `pi` actually
+installed. The session also carries `extension_ui_request` (an extension's `setStatus` /
+`setWidget`, whose status text holds terminal colour codes) and `queue_update`; neither is agent
+activity, and neither is rendered or counted as unparsed.
 
 Long-lived; stdin is a JSONL command channel, stdout is JSONL responses and events. Verified
 commands relevant to supervision:
@@ -108,7 +254,7 @@ commands relevant to supervision:
 | Command | Purpose |
 | --- | --- |
 | `{"id":"1","type":"prompt","message":"<mission>"}` | Start the work |
-| `{"type":"steer","message":"<msg>"}` | Queue guidance into the running agent |
+| `{"id":"steer-<uuid>","type":"steer","message":"<msg>"}` | Queue guidance into the running agent; the id, random and unguessable, is repeated in pi's answer |
 | `{"type":"follow_up","message":"<msg>"}` | Queue work for after the current run |
 | `{"type":"abort"}` | Stop the current turn |
 | `{"type":"get_state"}` | Session id, model, working directory |
@@ -128,6 +274,42 @@ SteerOutcome::Rejected(reason)
 SteerOutcome::Unsupported
 ```
 
+**A steer at the settle.** pi queues a steer whenever it reads one — also after the agent has
+settled, when nothing will take it from the queue (pi 1.8.0 `AgentSession._queueSteer`), and the
+session is closed at the settle. So `steer()` does not report `Queued` when the write succeeds:
+it waits (at most 5 s, `STEER_ACK_TIMEOUT`) for pi's `response` carrying the steer's id, and
+reads it in stream order:
+
+| pi's answer | Outcome |
+| --- | --- |
+| `success: true`, `queued`, before `agent_settled` | `Queued` |
+| `success: true`, `queued`, after `agent_settled` | `Rejected` ("the agent had already settled …") |
+| `success: true`, `handled` (an input handler consumed it) | `Rejected` |
+| `success: false` | `Rejected` with pi's error |
+| none, and the session settled, its leader exited, or its stream ended | `Rejected` (not delivered) — the leader exiting counts even while a `setsid` descendant still holds stdout open |
+| none within 5 s, session still running | `Queued` (written, unacknowledged; logged) |
+
+A steer requested once the stream has said `agent_settled` is refused without being written.
+One race is left that no answer can show: pi answers `queued` while the agent is still running,
+then settles without taking the steer (its `agent_settled` extension handlers run after its last
+look at the queue). `Queued` was true when it was said and is not revised; instead the last
+`queue_update` before `agent_settled` (pi's whole steering queue) is checked, and a non-empty
+queue puts a line in the worker's output — *"the agent settled with N steering message(s) it
+had not taken; pi will not deliver them"* — so a person and a model judging the worker both see
+the guidance was lost. Queued still never means delivered.
+
+**These verdicts are advisory.** They are read from pi's stdout, which the agent's own tools can
+write to (a `bash` call can reach `/proc/$PPID/fd/1`). The steer id is a random v7 uuid, so the
+agent cannot address an answer to a steer it has not seen, and only the first answer to an id
+counts. Answers to ids no steer is waiting on are dropped as they are read, before the cap on
+held answers (16) applies: an earlier revision capped first, so a flood of answers with junk ids
+in the same read as pi's real `success: false` pushed the real one out, and the steer waited out
+its 5 s to be reported `Queued` (or, with the session ending, `Rejected` without pi's reason)
+(`junk_steer_answers_cannot_push_out_the_real_one`). A worker that forges `agent_settled` or a `queue_update` can still make its steer
+read as `Rejected` or its queue as undelivered. A verdict therefore only does accounting — the
+steer budget, the record, a line in the log — and decides nothing on its own; like everything a
+worker emits, it is not evidence (§7).
+
 `SteerRecord` stores the outcome, the raw response, and the queue depth at send time. Policy may
 steer the same worker at most `max_steers_per_worker` times (default 1), because a queue that
 never drains is indistinguishable from a stuck worker.
@@ -139,13 +321,54 @@ reaped like a one-shot one. `agent_end` is deliberately not the signal: pi docum
 compaction, a steer or follow-up work can follow it. The session also ends when pi's `response`
 to the mission's `prompt` is `success: false` or `disposition: "handled"`: pi documents that no
 run follows either, so no `agent_settled` will come. That worker ends as a `StreamError` carrying
-pi's reason (a bad `--model` is enough to cause it), never as `Completed`. A steer sent after the
+pi's reason (a bad `--model` is enough to cause it), never as `Completed`. The reason is flattened
+to one line with no control characters and held to 200 characters (the last a `…` when cut) before it is logged or kept —
+it is written as a log line of its own, and a newline in it would forge the next one — and it is
+the activity's `terminal_error` (§3.1) too. A steer sent after the
 session settled is `Rejected` ("the agent has settled"), not `Unsupported` — the backend is still
 steerable. Before
 this, nothing closed stdin and an RPC run could end only at `worker_timeout` or by a policy stop.
 
-`abort` is used for `TerminateReason::Timeout | Cancelled`; `terminate()` sends `abort`, waits
-`terminate_grace`, then kills the process group.
+The wait for the exit after the close is bounded too, by a close grace of 10 s
+(`DEFAULT_CLOSE_GRACE`; the recorded session exited 0.03 s after its close). A session still
+alive then has its process group killed, and a line in its output says so. Such a worker is
+classified **as if it had exited 0**: `Completed` after `agent_settled`, the `StreamError` above
+after a refusal. The agent had said it would not continue; only its shutdown hung, and what the
+work amounts to is for the checks to judge, not for an exit status the supervisor caused.
+
+**Extension dialogs.** pi forwards an extension's `ctx.ui` calls as `extension_ui_request`
+records (pi's `docs/rpc-extension-ui.md`). The *dialog* methods — `select`, `confirm`, `input`,
+`editor` — block the session until the client writes an `extension_ui_response` with the
+request's `id`; the fire-and-forget ones (`notify`, `setStatus`, `setWidget`, `setTitle`,
+`set_editor_text`) expect nothing. No person is attached to a subprocess worker (a herdr pane
+is a different backend, where pi runs in its own TUI), so an unanswered dialog would hold the
+run until `worker_timeout`. Each dialog is answered with pi's documented cancellation,
+
+```json
+{"type":"extension_ui_response","id":"<id>","cancelled":true}
+```
+
+which the extension receives as `undefined` (`select`/`input`/`editor`) or `false`
+(`confirm`). The worker's output gets a line naming the method and the title (one line,
+bounded) and saying aftman cancelled it, so a person reading the log and a model judging the
+worker both see that the agent was refused something it asked for. The line is written only
+once the cancellation has been: a dialog that arrives after the input was closed (after the
+settle, or an abort) or after the session ended gets *"it could not be answered: …"* instead,
+because the output is evidence and must not state an action that did not happen. Fire-and-forget requests
+get no answer and no line. Bounded: at most 32 dialogs per session are answered
+(`rpc::MAX_DIALOG_ANSWERS`); past that one line says so and the rest are left — a dialog with
+a `timeout` resolves itself, one without stalls until `worker_timeout`. An id that is not a
+short string cannot be echoed back and is logged, not answered. The recorded pi 1.8.0
+session (`pi/rpc-steer.jsonl`) has only `setStatus` and `setWidget`.
+
+`abort` is used for `TerminateReason::Timeout | Cancelled` (a `terminate` for either, and the
+worker's own `worker_timeout`): the worker writes `{"type":"abort"}`, then closes stdin, waits
+`terminate_grace`, then kills the process group. pi reads its input in order, so the turn is
+stopped first and the shutdown the close requests does not wait for it; nothing is signalled
+before the kill. If the abort cannot be written — the input is already closed, the session is
+shutting down — the interrupt is `SIGINT`, as for every other backend. `Stopped` and
+`Superseded` keep `SIGINT`. A session that then exits cleanly is recorded `Terminated` with the
+reason, not `Completed`: it ended because it was aborted.
 
 ### 3.3 Mission construction
 
@@ -172,6 +395,7 @@ explicit does not make output trustworthy (§7) but it makes an honest worker's 
 ```bash
 agy --print="<mission>" \
     --output-format stream-json \
+    --print-timeout <worker_timeout less headroom> \
     --model <model> \
     --effort <low|medium|high|xhigh|max> \
     [--sandbox] [--add-dir <dir>]
@@ -195,13 +419,29 @@ kernel truncate it or the launch fail opaquely.
 
 - `stream-json` emits one JSON object per event; `json` emits a single final object. Aftman uses
   `stream-json` so the output tail exists while the worker is still running.
-- `--print` runs a single non-interactive turn. `--print-timeout` bounds it; aftman sets this to
-  `worker_timeout` so the CLI and the supervisor agree on the clock rather than fighting.
+- `--print` runs a single non-interactive turn. `--print-timeout` bounds it, and aftman passes
+  it on every `agy` worker so the CLI and the supervisor agree on the clock rather than fighting.
+  **The CLI's limit runs out first:** it is the worker's `worker_timeout` (`WorkerCtx::timeout`)
+  less a tenth of it, at most 30 s (`backends::print_timeout`; 2670s for the default 45 min),
+  written as Go reads a duration (`2670s`, or `1350ms` below whole seconds). When it expires
+  `agy` ends the turn itself: it terminates the background tasks it started, returns the partial
+  result, and says why — `result.status: ERROR`, `finished_reason: print_timeout`, exit 3
+  (`agy/failed-print-timeout.jsonl`). That is decoded like any failed run: the worker ends
+  `Failed` (exit 3), its activity keeps what the turn did, and its `terminal_error` reads
+  `print_timeout: print timeout after …`. Had the supervisor's clock run out first, the process
+  group would have been killed with nothing said. The supervisor's own limit is unchanged and
+  never extended: it stays the backstop for a CLI that does not stop. Without `--print-timeout`,
+  agy 1.5.25 waits for its background tasks with no limit of its own (its changelog), so the
+  flag also bounds those. `aftman doctor` checks the flag against `--help` with the rest.
 - `--json-schema <schema|file>` constrains the **final** result only, and is used by aftman for the
   *verifier* mission (§6), not for coding missions.
 - `--conversation <id>` / `--continue` support resume, which is how a `Retry` reuses context when
   the operator enables it (`--resume-on-retry`). Default off: a retry with full context tends to
-  repeat the same mistake.
+  repeat the same mistake. Recorded on agy 1.5.25 (`agy/session-first.jsonl`,
+  `session-resumed.jsonl`): the id is `conversation_id`, on the `init` event and on `result`, and
+  the resumed run reports the same one with `num_turns` 2. The decoder keeps it as
+  `StreamActivity::backend_session_id` (an empty `conversation_id`, which an unknown-model failure
+  reports, is no id). A resumed worker runs `--conversation <id>` (§2.1).
 - `--input-format stream-json` accepts NDJSON turns on stdin. It allows *follow-up* turns but does
   not deliver input mid-turn, so `supports_steering = false`.
 
@@ -229,11 +469,35 @@ rather than blocking. See §8.1 for the full posture mapping.
   constrained (§6).
 - `--resume <session-id>`, `--continue`, `--fork-session`, and `--session-id` provide session
   continuity. `--bg/--background` starts a detached session and returns an id that can be resumed
-  later.
-- `--no-session-persistence` is used for verifier missions, which must not pollute the coding
-  session.
+  later. Recorded on claude 2.1.340 (`claude/session-first.jsonl`, `session-resumed.jsonl`): the
+  id is `session_id` on `system/init` and on `result`, and `--resume` with it continued the
+  session under the same id. The decoder keeps it as `StreamActivity::backend_session_id`. A
+  resumed worker runs `--resume <id>` before the `--` that the mission still follows (§2.1).
+- `--no-session-persistence` is passed to every **verifier** worker (`backends::Turn::verifier`,
+  set from `WorkerCtx::task`), so a verifier's session is never written to disk: it is not the
+  coding session, nothing may resume it, and it must not pollute the operator's session list. The
+  flag is valid only with `-p`, which every `claude` worker runs. A coding worker's session
+  persists, because a retry may resume it (§2.1). `agy` has no equivalent: no session-persistence
+  switch appears among the flags of the agy 1.5.25 binary (read from the binary, not run), so an
+  `agy` verifier's conversation is kept by agy like any other. Aftman never resumes it (§2.1),
+  which is the part that matters to supervision; the conversation itself stays in agy's history.
 - No mid-turn input channel: `supports_steering = false`. A `Steer` degrades to
   stop-then-resume-with-guidance only if `--resume-on-retry` is enabled; otherwise stop/retry.
+  As built for `claude` and `agy` alike: policy's `Stop`, then its `Retry`, and the resumed turn
+  carries the `Stop`'s reason (§2, §2.1).
+
+**The backend session id** (`agy`'s `conversation_id`, `claude`'s `session_id`; `pi` runs
+`--no-session` and has none) is kept for a later `--resume-on-retry`, which hands it back to the
+CLI as an argument (§2.1), and it fails closed: not resuming is safe, resuming the wrong session is not.
+The id kept is the **first** the stream names — `claude`'s `system/init`, `agy`'s `init`, which
+the CLI writes before the agent has run anything — and only if it is 1–128 characters of
+`[A-Za-z0-9_-]` not starting with `-` (`activity::is_valid_session_id`). Every later id must
+agree with it (the `result` repeats it). The worker controls stdout once it runs, and a tool can
+write a `result` line of its own, so an id that is not plain, or a later id that differs, keeps
+**no** id for the rest of the stream, with one log line saying so
+(`✗ <backend> reported more than one session id …`); a planted id never replaces the real one.
+An empty id (agy's `"conversation_id": ""`, no conversation) is no id. It is persisted on `WorkerRecord::activity` but is supervisor bookkeeping, not evidence: it is
+**not** projected into `worker_activity` or the content digest, so no model sees it.
 
 The stdout schema of `stream-json` is verified against a recording
 (`crates/aftman-workers/tests/fixtures/claude/print.jsonl`, claude 2.1.293): `system`,
@@ -241,8 +505,13 @@ The stdout schema of `stream-json` is verified against a recording
 bookkeeping rather than agent activity and are deliberately not rendered, so a log does not read as
 though the agent did something when the CLI was merely signing in. Claude reports
 cumulative-input usage per turn rather than a run total, so the last turn's counts are kept and not
-summed. There is no recorded fixture for a *failed* claude run, so that path is still only gated by
-`aftman doctor --worker claude --probe`.
+summed.
+
+A *failed* claude run is recorded too (`claude/failed-bad-model.jsonl`, claude 2.1.340, `--model`
+naming a model that does not exist, exit 1), and it showed that `result.subtype` cannot be trusted
+on its own: the run ended `"subtype":"success"` **and** `"is_error":true`, with
+`terminal_reason: "api_error"` and `api_error_status: 404`. `is_error: true` wins: the terminal
+status is then the subtype only when it is an `error_*` one, and `error` otherwise.
 
 ## 6. The verifier is a worker
 
@@ -394,6 +663,13 @@ worker, so this must be decided up front, not discovered at runtime.
 mode = "sandboxed"     # sandboxed | auto-approve | interactive
 ```
 
+**Status (M8): the posture is chosen per run, not in `config.toml`.** `[workers.permissions]`,
+`[workers.pi]` and `[workers] trust_project_config` below are design: the `[workers]` reader reads
+only `resume_on_retry` and refuses every other key as unknown (`invalid_config`,
+[02-lld.md §12](02-lld.md)). What works today is the run's own flags: `--permissions
+sandboxed|auto-approve|interactive` (the run request's `permissions`) and `--external-sandbox`
+(its `external_sandbox`).
+
 ### 8.1 Per-backend permission mapping
 
 There is no single `--sandbox` flag the three CLIs share. `mode` is a *posture* that each backend
@@ -410,10 +686,14 @@ pretending:
 trust of *project-local files* (AGENTS.md, extensions, skills), not tool permissions. So `sandboxed`
 cannot be honoured for `pi` by a CLI flag, and aftman does not silently degrade:
 
-- with `mode = "sandboxed"` and `--worker pi`, startup **fails** with guidance, unless the operator
-  either sets `[workers.pi] sandbox = "container"` to assert that isolation is provided externally
-  (container, VM, or throwaway checkout), or explicitly moves to `mode = "auto-approve"` and sets
-  `AFTMAN_ACK_UNSANDBOXED=1`;
+- with `--permissions sandboxed` (the default) and `--worker pi`, startup **fails** with guidance
+  (`SpecError::SandboxNotExpressible`), unless the operator either passes `--external-sandbox` to
+  assert that isolation is provided externally (container, VM, or throwaway checkout), or
+  explicitly moves to `--permissions auto-approve` and sets `AFTMAN_ACK_UNSANDBOXED=1` in the
+  environment of the client that starts the run. The design's `[workers.pi] sandbox = "container"`
+  would be the configuration-file form of `--external-sandbox`; it is refused today, and the
+  refusal's guidance names only the flag
+  (`pi_with_sandboxed_is_refused_rather_than_silently_downgraded`);
 - this is the honest failure mode. Passing a flag `pi` does not have would crash on launch; passing
   nothing would leave a headless daemon with an unpinned permission posture and no record of it.
 
@@ -426,8 +706,9 @@ project settings, `agy` projects. Aftman does not load it:
 - `agy` and `claude` are not passed `--add-dir` for paths outside the repository, and any
   project-config trust flag is left off.
 
-`[workers] trust_project_config = true` opts back in, is recorded in `meta.json`, and prints a
-warning. This addresses the same threat as [08-security.md §10](08-security.md) item 2 (a malicious
+There is no opt-in today. The design's `[workers] trust_project_config = true` would opt back in,
+be recorded in `meta.json`, and print a warning; until it is built it is refused as an unknown key
+([02-lld.md §12](02-lld.md)), so project-local agent configuration is never loaded. This addresses the same threat as [08-security.md §10](08-security.md) item 2 (a malicious
 repository) one step earlier: instead of noticing drift after the agent has acted, the agent's
 project-local extensions are never loaded.
 
@@ -503,6 +784,10 @@ Identical for every backend:
 interrupt → wait terminate_grace (5s) → kill process group
 ```
 
+The interrupt is `SIGINT` to the group, except for a `pi --mode rpc` session stopped for a
+timeout or a cancellation, whose interrupt is its own `abort` command followed by closing its
+input (§3.2). The grace and the kill are the same.
+
 - Unix: children are started with `process_group(0)`, so `kill(-pgid, SIGKILL)` reaches the whole
   tree. This matters: coding agents spawn shells, test runners, and language servers.
 - **The group is ended whenever the worker exits**, not only when it is terminated: a helper it
@@ -571,22 +856,40 @@ interrupt → wait terminate_grace (5s) → kill process group
    Hand-written fixtures for a third-party CLI format are how parsers rot. (Doc 09 M8 sequences
    this work; the red line here is that a backend without a recorded fixture stays gated behind
    `aftman doctor --probe-workers`.)
-   *Gated today:* `pi --mode rpc`, the shape `--worker pi --steer` selects. `run` refuses it
+   *Gated today:* `pi --mode rpc`, the shape `--worker pi --steer` selects. It is recorded now
+   (`pi/rpc-steer.jsonl`, pi 1.8.0), and the gate stays: a supervised session depends on the
+   installed pi settling and then exiting when its input closes, which one recording cannot vouch
+   for on another machine or version. Lifting it is a separate decision. `run` refuses it
    (`invalid_config`, naming the probe) unless `<state dir>/verified-streams.json` records a probe
    turn by this aftman of **the executable this run would start** — `pi` resolved against the
    run's own worker environment, which is the client's forwarded `PATH`, not the daemon's — and
    that executable still reports the recorded `--version`. The path is canonical (symlinks
    resolved), so the same `pi` reached through a version manager's per-shell symlink directory
    (fnm's `fnm_multishells/…/bin`) is one file from every shell. The run then starts it by that
-   canonical path, so the file checked is the file run. The probe records a turn only if it
-   decoded, said `agent_settled` without `aborted`, and exited 0 once its input closed
-   (`crates/aftman-cli/src/verified.rs`). With no record, nothing is looked up or run. Run the
+   canonical path, so the file checked is the file run. `--version` is read within a 10 s
+   deadline, and nothing of the reading outlives it: the CLI's process group is killed and the
+   pipe closed, so a descendant that left the group with `setsid` and still holds stdout costs
+   no parked thread (`installed_version`). The probe records a turn only if it
+   decoded, said `agent_settled` without `aborted`, and exited 0 once its input closed, within
+   the same close grace a run allows (`DEFAULT_CLOSE_GRACE`, §3.2; a longer wait would verify a
+   pi every run then kills) (`crates/aftman-cli/src/verified.rs`). With no record, nothing is looked up or run. A record
+   in the format an earlier aftman wrote — before it named the executable — cannot be honoured,
+   and the refusal says so (the record's format changed; re-run the probe) rather than claiming
+   no probe was ever run. Run the
    probe from the shell you start runs from: another shell whose `PATH` finds another `pi` is
    refused. The record is per state directory; a daemon with a different state directory than the
    shell that ran `doctor` will not see it, which `doctor` already reports.
-   *Recorded so far:* `pi/one-shot.jsonl` (with a tool call, and the `message_update` text-delta
-   shape that a hand-written input had got wrong), `agy/print.jsonl`, `claude/print.jsonl`. A
-   **failed** run per backend, and a `pi --mode rpc` session, are still unrecorded.
+   *Recorded so far* (provenance in `tests/fixtures/README.md`): `pi/one-shot.jsonl` (pi 1.3.0,
+   with a tool call, and the `message_update` text-delta shape that a hand-written input had got
+   wrong), `agy/print.jsonl`, `claude/print.jsonl`; and, on 2026-12-08, `pi/one-shot-1.8.jsonl`,
+   `pi/rpc-steer.jsonl` (a `pi --mode rpc` session with a steer), `claude/session-first.jsonl` /
+   `session-resumed.jsonl` and `agy/session-first.jsonl` / `session-resumed.jsonl` (a turn, then
+   its resume), and a **failed** run per backend: `claude/failed-bad-model.jsonl`,
+   `agy/failed-bad-model.jsonl`, `agy/failed-print-timeout.jsonl`, `pi/failed-no-api-key.jsonl`
+   (stdout holds only the session header; the reason is on stderr) and
+   `pi/failed-bad-model.stderr` (stdout empty). Not recorded: a `pi` turn that fails *inside* the
+   stream (an assistant message with `stopReason: "error"`, seen live as a 429), which the decoder
+   test builds from a recorded `message_end` and says so.
 7. Add the backend row to the matrix in §1 with the version you verified against.
 
 ## 13. What is deliberately not supported

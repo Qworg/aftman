@@ -1,0 +1,35 @@
+run id      01a25894-2357-723e-a96f-1b9e404d50f8
+created     2026-12-09 2:13:53.111383225 +00:00:00
+repo        ~/Development/aftman/target/live-repo
+status      needs_human
+worker      pi
+last seq    42
+job         Add a file named HELLO.txt at the repository root containing exactly one line: hello. Commit nothing; leave the change in the working tree. Change no other file.
+posture     permissions sandboxed, external sandbox true, steering available
+retries     resume on retry off
+directive   Escalate (worker limit reached before completion)
+
+open escalation 01a25894-8959-7200-8ee9-e34f0314096f (check)
+  The worker budget is exhausted and the job does not look complete.
+  answer: aftman answer 01a25894-2357-723e-a96f-1b9e404d50f8 01a25894-8959-7200-8ee9-e34f0314096f "<guidance>"   (or --accept --recheck --stop --claim-complete)
+
+timeline
+  > [   2] STATE_CHANGED: -> routing
+  > [   4] STATE_CHANGED: -> running
+  > [   5] STATE_CHANGED: -> assessing
+  * [  10] DIRECTIVE_SELECTED: StartWorker
+          reason: meaningful implementation work remains
+  > [  12] STATE_CHANGED: -> running
+  > [  15] STATE_CHANGED: -> assessing
+  * [  20] DIRECTIVE_SELECTED: StartWorker
+          reason: meaningful implementation work remains
+  > [  22] STATE_CHANGED: -> running
+  > [  25] STATE_CHANGED: -> assessing
+  * [  30] DIRECTIVE_SELECTED: StartWorker
+          reason: meaningful implementation work remains
+  > [  32] STATE_CHANGED: -> running
+  > [  35] STATE_CHANGED: -> assessing
+  * [  40] DIRECTIVE_SELECTED: Escalate
+          reason: worker limit reached before completion
+  ? [  41] ESCALATION_RAISED
+  > [  42] STATE_CHANGED: -> needs_human

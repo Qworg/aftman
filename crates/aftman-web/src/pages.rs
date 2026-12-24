@@ -1075,7 +1075,17 @@ fn summarise(kind: EventKind, payload: &serde_json::Value) -> String {
     match kind {
         EventKind::WorkerStarted => {
             let what = strings("worker_id");
-            format!("worker {}", short_id(&what))
+            // A retry's coding worker: whether it continued the replaced worker's session
+            // (`docs/04-workers.md` §2.1). Escaped with the rest of the row.
+            match aftman_core::worker::RetryContinuity::of_worker_started(payload) {
+                Some(aftman_core::worker::RetryContinuity::Resumed { from }) => format!(
+                    "worker {} · resumed the session of worker {}",
+                    short_id(&what),
+                    short_id(&from.to_string())
+                ),
+                Some(retry) => format!("worker {} · {}", short_id(&what), retry.describe()),
+                None => format!("worker {}", short_id(&what)),
+            }
         }
         EventKind::WorkerOutput => {
             let text = strings("text");
@@ -1323,6 +1333,36 @@ mod tests {
             checks: vec![entry],
         })
         .expect("serializes")
+    }
+
+    #[test]
+    fn a_retrys_worker_row_says_whether_it_resumed() {
+        let started = |resume: serde_json::Value| {
+            EventEnvelope::new(
+                EventSeq(4),
+                RunId::new(),
+                time::macros::datetime!(2026-01-01 00:00:00 UTC),
+                EventKind::WorkerStarted,
+                serde_json::json!({"worker_id": "0192aaaa-bbbb", "resume": resume}),
+            )
+        };
+        let from = aftman_core::ids::WorkerId::new();
+        let row = event_row(&started(
+            serde_json::json!({"outcome": "resumed", "from": from}),
+        ));
+        assert!(row.contains("resumed the session of worker"), "{row}");
+        let row = event_row(&started(
+            serde_json::json!({"outcome": "fresh", "reason": "previous_was_verifier"}),
+        ));
+        assert!(
+            row.contains("fresh session (the previous worker was a verifier)"),
+            "{row}"
+        );
+        // A shape this release does not model renders nothing of it.
+        let row = event_row(&started(
+            serde_json::json!({"outcome": "fresh", "reason": "<script>"}),
+        ));
+        assert!(!row.contains("script"), "{row}");
     }
 
     #[test]

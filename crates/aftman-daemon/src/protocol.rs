@@ -270,6 +270,14 @@ pub struct RunStartParams {
     /// `[ensemble]` table, whose other keys still apply. `false` leaves the table to decide.
     #[serde(default)]
     pub ensemble: bool,
+    /// `--resume-on-retry`: a retry's coding worker continues the session of the worker it
+    /// replaces, where the backend can (`docs/04-workers.md` §2.1). Turns it on for this run
+    /// over the daemon's `[workers] resume_on_retry`; `false` leaves the file to decide.
+    ///
+    /// Sent only when `true`: this struct is `deny_unknown_fields`, so a key a daemon
+    /// started before the upgrade does not know would refuse every run, flag or not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resume_on_retry: bool,
     #[serde(default)]
     pub simulate_model: bool,
     /// Environment variables the client forwards to this run's worker.
@@ -282,7 +290,10 @@ pub struct RunStartParams {
     /// Names only are recorded on the run; values are never persisted. A name that
     /// belongs to the supervisor is rejected here and again where the worker environment
     /// is built.
-    #[serde(default)]
+    ///
+    /// Sent only when non-empty, for the same reason as `resume_on_retry`: it postdates the
+    /// first protocol.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
 }
 
@@ -301,6 +312,7 @@ impl RunStartParams {
             model: None,
             verify: None,
             ensemble: false,
+            resume_on_retry: false,
             simulate_model: false,
             env: BTreeMap::new(),
         }
@@ -1162,6 +1174,36 @@ mod tests {
 
     fn decode(v: &Value) -> Result<Envelope, RequestError> {
         decode_request(&v.to_string())
+    }
+
+    #[test]
+    fn a_run_start_without_the_newer_options_is_what_an_older_daemon_accepts() -> R {
+        // `RunStartParams` is `deny_unknown_fields`, and an upgraded client may still be
+        // talking to the daemon it started before the upgrade. An option added after the M3
+        // protocol is therefore sent only when it is used: a plain `aftman run` must reach
+        // an older daemon as the M3 shape.
+        let plain = serde_json::to_value(RunStartParams::new("/r", "do it"))?;
+        let keys: Vec<&str> = plain
+            .as_object()
+            .ok_or("an object")?
+            .keys()
+            .map(String::as_str)
+            .collect();
+        for newer in ["resume_on_retry", "env"] {
+            assert!(!keys.contains(&newer), "{newer} sent unused: {plain}");
+        }
+        let used = serde_json::to_value(RunStartParams {
+            resume_on_retry: true,
+            env: [("PATH".to_owned(), "/bin".to_owned())].into(),
+            ..RunStartParams::new("/r", "do it")
+        })?;
+        assert_eq!(used["resume_on_retry"], true);
+        assert_eq!(used["env"]["PATH"], "/bin");
+        // And an absent key is the default on the way in.
+        let back: RunStartParams = serde_json::from_value(plain)?;
+        assert!(!back.resume_on_retry);
+        assert!(back.env.is_empty());
+        Ok(())
     }
 
     #[test]

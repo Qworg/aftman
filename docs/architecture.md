@@ -544,7 +544,8 @@ Stop   otherwise
 ```
 
 So a backend that cannot take mid-turn input degrades to stop-and-retry with the same
-thresholds. This is why a backend's `supports_steering` must be honest.
+thresholds — and, under `--resume-on-retry`, the retry resumes the stopped session with the
+stop's reason as guidance (doc 04 §2.1). This is why a backend's `supports_steering` must be honest.
 
 ---
 
@@ -776,7 +777,7 @@ sequenceDiagram
     end
     alt terminate (Stop, Cancel, Supersede, Timeout)
         R->>B: terminate(reason)
-        B->>G: SIGINT to the group
+        B->>G: SIGINT to the group (pi RPC, Timeout or Cancel: abort + close stdin)
         Note over B,G: wait terminate_grace (5 s)
         B->>G: SIGKILL to the group, only if still live
     else worker exits by itself

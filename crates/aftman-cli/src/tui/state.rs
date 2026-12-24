@@ -804,6 +804,13 @@ impl WatchState {
             Level::Info,
             format!("worker started ({kind} {task}): {mission}"),
         );
+        if let Some(retry) = aftman_core::worker::RetryContinuity::of_worker_started(p) {
+            self.note(
+                event,
+                Level::Info,
+                clean_field(&format!("retry: {}", retry.describe()), MAX_FIELD_CHARS),
+            );
+        }
     }
 
     fn on_output(&mut self, p: &Value) {
@@ -1380,6 +1387,39 @@ mod tests {
             })
             .collect();
         assert!(kinds.contains(&Level::Error) && kinds.contains(&Level::Warn));
+    }
+
+    #[test]
+    fn a_retrys_worker_notes_whether_it_resumed_the_session() {
+        let mut state = WatchState::new();
+        let from = aftman_core::ids::WorkerId::new();
+        state.apply(&ev(
+            1,
+            EventKind::WorkerStarted,
+            json!({"worker_id": "w2", "kind": "claude", "task": "Code", "mission_excerpt": "m",
+                   "resume": {"outcome": "resumed", "from": from}}),
+        ));
+        state.apply(&ev(
+            2,
+            EventKind::WorkerStarted,
+            json!({"worker_id": "w3", "kind": "claude", "task": "Code", "mission_excerpt": "m",
+                   "resume": {"outcome": "fresh", "reason": "\u{1b}[31mx"}}),
+        ));
+        let notes: Vec<&str> = state
+            .timeline
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Note(n) => Some(n.text.as_str()),
+                Entry::Decision(_) => None,
+            })
+            .collect();
+        assert!(
+            notes.contains(&format!("retry: resumed the session of worker {from}").as_str()),
+            "{notes:?}"
+        );
+        // A shape this release does not model is not shown, escape and all.
+        assert_eq!(notes.iter().filter(|n| n.starts_with("retry:")).count(), 1);
+        assert_eq!(state.counts.attempts, 2);
     }
 
     #[test]

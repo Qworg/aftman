@@ -189,6 +189,7 @@ mod tests {
             output,
             activity: Arc::new(Mutex::new(None)),
             ledger: None,
+            resume: None,
         }
     }
 

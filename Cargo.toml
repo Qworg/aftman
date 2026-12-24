@@ -25,7 +25,7 @@ anyhow = "1.0"
 async-trait = "0.1"
 blake3 = "1.5"
 clap = { version = "4.5", features = ["derive", "env"] }
-nix = { version = "0.29", features = ["signal", "process", "fs", "user"] }
+nix = { version = "0.29", features = ["signal", "process", "fs", "user", "poll"] }
 # In-process repository reading. Observing a repository must never execute a program the
 # repository names, and git's clean/smudge/process filters, fsmonitor, diff drivers and
 # textconv are all programs with no switch to disable them. gix gives status and diffs as

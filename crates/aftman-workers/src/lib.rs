@@ -7,10 +7,10 @@
 //!
 //! | Backend | Steering | Verified against |
 //! | --- | --- | --- |
-//! | [`backends::pi_oneshot`] | no | pi 1.3.0 |
-//! | [`backends::pi_rpc`] | yes | unrecorded: gated behind `aftman doctor --probe-workers` |
-//! | [`backends::agy`] | no | agy 1.4.2 |
-//! | [`backends::claude`] | no | claude 2.1.299 |
+//! | [`backends::pi_oneshot`] | no | pi 1.3.0, 1.8.0 |
+//! | [`backends::pi_rpc`] | yes | pi 1.8.0; gated behind `aftman doctor --probe-workers` |
+//! | [`backends::agy`] | no | agy 1.4.2, 1.5.25 |
+//! | [`backends::claude`] | no | claude 2.1.299, 2.1.340 |
 //! | [`backends::generic`] | no | operator-supplied |
 //! | [`simulated::SimulatedWorker`] | yes (synthetic) | — |
 //!
@@ -24,6 +24,7 @@ pub mod backends;
 pub mod evidence;
 pub mod output;
 pub mod process;
+pub mod rpc;
 pub mod simulated;
 pub mod subprocess;
 
@@ -121,10 +122,9 @@ pub fn is_supervisor_secret(key: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "TYPESAFE_",
         "AFTMAN_",
-        // Provider keys are not granted to a worker by default; an agent normally
-        // authenticates itself through its own login. `inherit_provider_keys` in the
-        // run config opts in explicitly, and every run that does so records which
-        // names were granted.
+        // Provider keys are never granted to a worker; an agent authenticates itself
+        // through its own login. The designed `[workers] inherit_provider_keys` opt-in
+        // is not built (docs/08-security.md §2.2), so `--pass-env` refuses them too.
         "OPENROUTER_API_KEY",
         "ANTHROPIC_API_KEY",
         "OPENAI_API_KEY",

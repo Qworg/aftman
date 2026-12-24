@@ -342,7 +342,7 @@ what its selection describes ([03-jev.md §5](03-jev.md)).
 | `factory_status` | Status, counters, elapsed, attempts | always included |
 | `active_worker` | Kind, mission, model, elapsed, status, exit | included |
 | `worker_output` | Head and tail of the bounded log, per stream | included |
-| `worker_activity` | Decoded stream: tool-call and failure counts, distinct tool names (capped at 32), tokens, cost, the backend's own terminal status | included |
+| `worker_activity` | Decoded stream: tool-call and failure counts, distinct tool names (capped at 32, each one line of at most 64 chars), tokens, cost, the backend's own terminal status (a plain word of at most 64 chars, else `unrecognized`), and its own reason for failing (`terminal_error`: the backend's claim, one line, capped at 500 chars, `null` when it gave none) | included |
 | `observation_note` | Why the repository could not be read this cycle, when it could not | included |
 | `worker_history` | Summaries of ended workers | included |
 | `steering_history` | Steers sent, outcomes, queue depth | included |
@@ -609,7 +609,12 @@ else Stop
 ```
 
 A non-steerable backend therefore degrades to stop/retry automatically, with the same thresholds.
-This is why `supports_steering` must be honest (see [04-workers.md §2](04-workers.md)).
+This is why `supports_steering` must be honest (see [04-workers.md §2](04-workers.md)). The
+`Stop` carries the reason the `Steer` would have delivered; after it, `retry-stopped` proposes
+`Retry`, and under `--resume-on-retry` the runtime resumes the stopped worker's session with that
+reason as guidance ([04-workers.md §2.1](04-workers.md)) — policy decides the same thing either
+way. This applies to the built-in rules above; a declarative `propose = "steer"` rule on a
+non-steerable backend is suppressed with `CapabilityUnavailable`, not turned into a `Stop`.
 
 **This decision is pure, and that requires the inputs to be in `PolicyInput`.** `within_grace`
 depends on the current time and on `worker.last_steered_at`; `steer_count` lives on the worker

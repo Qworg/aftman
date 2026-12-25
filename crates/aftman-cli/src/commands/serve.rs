@@ -12,7 +12,7 @@ use aftman_core::clock::SystemClock;
 use aftman_daemon::{Daemon, DaemonConfig, DaemonPresence, LifecycleError, probe, shutdown_signal};
 use aftman_store::FileRunStore;
 
-use crate::autostart::{connect_existing, wait_until_gone};
+use crate::autostart::{connect_answering, connect_existing, wait_until_gone};
 use crate::commands::{Ctx, provider_comparison};
 use crate::error::{CliError, exit};
 use crate::factory::{CliFactory, Mode};
@@ -291,8 +291,8 @@ pub async fn stop(ctx: &Ctx) -> Result<u8, CliError> {
 /// The daemon is reachable but unhealthy.
 pub async fn status(ctx: &Ctx) -> Result<u8, CliError> {
     let paths = ctx.paths()?;
-    let mut client = match connect_existing(&paths, ctx.client).await {
-        Ok(client) => client,
+    let (_client, status) = match connect_answering(&paths, ctx.client).await {
+        Ok(answering) => answering,
         Err(error) if error.is_not_running() => {
             match probe(&paths).await {
                 DaemonPresence::Busy { pid } => outln!(
@@ -309,7 +309,6 @@ pub async fn status(ctx: &Ctx) -> Result<u8, CliError> {
         }
         Err(error) => return Err(error.into()),
     };
-    let status = client.status().await?;
     outln!("aftman daemon running")?;
     outln!("  pid        {}", status.pid)?;
     outln!("  version    {}", status.version)?;

@@ -230,18 +230,20 @@ fn every_reason_that_reaches_an_event_is_capped_on_a_character_boundary() {
 #[tokio::test]
 async fn a_factory_slower_than_the_grace_does_not_turn_graceful_cancels_into_aborts() -> TestResult
 {
-    let mut h =
-        Harness::start_with(|c| c.manager.shutdown_grace = Duration::from_millis(150)).await?;
+    // The grace is also all the time the live run has to record its end, so it must be long
+    // enough for a busy machine: at 150 ms this failed one time in four under load, with the
+    // daemon doing exactly what it promises (aborting a run that overran the grace).
+    let mut h = Harness::start_with(|c| c.manager.shutdown_grace = Duration::from_secs(2)).await?;
     let mut a = h.client().await?;
     let steady = h.start_run(&mut a, |_| {}).await?;
     h.wait_worker_running().await;
     let mut stopper = h.client().await?;
 
-    // A start whose factory takes 300 ms, i.e. twice the grace.
+    // A start whose factory takes 4 s, i.e. twice the grace.
     let slow = a
         .send(
             "run.start",
-            json!({ "repo": h.repo, "job": "x", "verify": "slow-build" }),
+            json!({ "repo": h.repo, "job": "x", "verify": "slower-build" }),
         )
         .await?;
     tokio::time::sleep(Duration::from_millis(30)).await;

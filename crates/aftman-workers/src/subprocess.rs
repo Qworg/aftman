@@ -184,7 +184,7 @@ pub struct SubprocessWorker {
     /// is left, the group id can be reused by an unrelated process group (`signal_live`).
     /// Only ever held for a check and a system call, never across an `await`.
     signal_lock: Mutex<()>,
-    stdin: tokio::sync::Mutex<Option<ChildStdin>>,
+    stdin: std::sync::Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
     /// Why the live group was asked to stop, if it was: a session that ends cleanly because
     /// it was aborted (`docs/04-workers.md` §3.2) has been terminated, not completed.
     terminating: Mutex<Option<(i32, TerminateReason)>>,
@@ -242,7 +242,7 @@ impl SubprocessWorker {
             close_grace: DEFAULT_CLOSE_GRACE,
             pgid: std::sync::atomic::AtomicI32::new(0),
             signal_lock: Mutex::new(()),
-            stdin: tokio::sync::Mutex::new(None),
+            stdin: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             terminating: Mutex::new(None),
             steers: Mutex::new(None),
         }
@@ -267,7 +267,7 @@ impl SubprocessWorker {
             close_grace: DEFAULT_CLOSE_GRACE,
             pgid: std::sync::atomic::AtomicI32::new(0),
             signal_lock: Mutex::new(()),
-            stdin: tokio::sync::Mutex::new(None),
+            stdin: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             terminating: Mutex::new(None),
             steers: Mutex::new(None),
         }
@@ -651,8 +651,17 @@ impl SubprocessWorker {
                 std::sync::atomic::Ordering::SeqCst,
             )
             .is_ok();
-        if cleared && let Ok(mut slot) = self.stdin.try_lock() {
-            *slot = None;
+        if cleared {
+            // A steer may be holding the lock for its bounded write. Do not leave the child's
+            // stdin installed in that case: take it as soon as the write releases the lock.
+            let stdin = std::sync::Arc::clone(&self.stdin);
+            if let Ok(mut slot) = stdin.try_lock() {
+                *slot = None;
+            } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    stdin.lock().await.take();
+                });
+            }
         }
         // The session is over once its group is retired, whether or not its stream has ended:
         // a descendant that left the group with `setsid` can hold stdout open indefinitely, and
@@ -1069,12 +1078,29 @@ impl Worker for SubprocessWorker {
         // pipe open, and no signal to the group reaches it, so the drain is bounded and then
         // abandoned rather than waited on — and nothing is signalled here, because the group
         // has been retired and its id may no longer be ours.
-        let mut drain = Box::pin(async move {
-            for task in [stdout_task, stderr_task].into_iter().flatten() {
-                let _ = task.await;
+        let mut stdout_task = stdout_task;
+        let mut stderr_task = stderr_task;
+        let timed_out = {
+            let mut drain = Box::pin(async {
+                if let Some(task) = stdout_task.as_mut() {
+                    let _ = task.await;
+                }
+                if let Some(task) = stderr_task.as_mut() {
+                    let _ = task.await;
+                }
+            });
+            tokio::time::timeout(DRAIN_GRACE, &mut drain).await.is_err()
+        };
+        if timed_out {
+            // A dropped `JoinHandle` detaches the pump task; a `setsid` descendant holding
+            // the pipe would keep it running after the worker and its run are over. Abort it.
+            if let Some(task) = stdout_task {
+                task.abort();
             }
-        });
-        let _ = tokio::time::timeout(DRAIN_GRACE, &mut drain).await;
+            if let Some(task) = stderr_task {
+                task.abort();
+            }
+        }
         // Dialogs asked after the last chance to answer them: the log says they were not.
         if let Some(dialogs) = dialog_receiver.as_mut() {
             while let Ok(dialog) = dialogs.try_recv() {
@@ -1882,6 +1908,38 @@ printf '%s\n{"id":"%s","type":"response","command":"steer","success":false,"erro
             seen,
             "the summary must be published before the worker exits"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_retired_worker_clears_stdin_even_when_a_write_holds_the_lock() -> TestResult {
+        // Review loose end: `clear_live` used `try_lock`, so a steer mid-write at retirement
+        // left the child's stdin installed in the worker after its group was gone.
+        let worker = SubprocessWorker::new(WorkerKind::Pi, spec("sleep 1"));
+        let mut child = tokio::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()?;
+        let stdin = child.stdin.take().ok_or("child stdin")?;
+        {
+            let mut slot = worker.stdin.lock().await;
+            *slot = Some(stdin);
+            worker.pgid.store(77, std::sync::atomic::Ordering::SeqCst);
+            // While this guard is held, `clear_live` cannot take the lock immediately.
+            worker.clear_live(77);
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if worker.stdin.lock().await.is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .map_err(|_| "stdin was not cleared after the lock was released")?;
+        let _ = child.kill().await;
+        let _ = child.wait().await;
         Ok(())
     }
 

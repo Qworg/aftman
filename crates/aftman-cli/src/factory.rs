@@ -751,6 +751,9 @@ fn run_config(params: &RunStartParams) -> Result<RunConfig, ProtocolError> {
         worker: resolve_worker(params.worker.as_deref().unwrap_or("simulated"))?,
         worker_model: params.model.clone(),
         verify,
+        escalation_timeout: params
+            .escalation_timeout_seconds
+            .map(std::time::Duration::from_secs),
         ..RunConfig::default()
     })
 }

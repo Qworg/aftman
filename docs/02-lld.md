@@ -639,9 +639,12 @@ didn't it stop?" is always answerable from the log.
         └──► Cancel  ──► Cancelled
 ```
 
-Terminal states: `Finished`, `Failed`, `Cancelled`. `NeedsHuman` is a wait state. A timeout of its
-own (default: none; `--escalation-timeout` optional) is **M7 and not implemented**: today a parked run
-waits for an answer, a cancel, or for every control handle to be dropped.
+Terminal states: `Finished`, `Failed`, `Cancelled`. `NeedsHuman` is a wait state. With
+`--escalation-timeout <seconds>` (protocol `escalation_timeout_seconds`, `RunConfig::escalation_timeout`)
+a parked run waits at most that long, then ends the way the no-channel path does: the worker is
+stopped, the question stays recorded and open, `RUN_FINISHED` carries status `needs_human`, and the
+CLI exits `3`. With no option set (the default) it waits for an answer, a cancel, or for every
+control handle to be dropped.
 
 **`NeedsHuman` is a wait only when something can answer.** With a control channel attached
 (`FactoryRuntime::drive(started, Some(control))`, §7.1) the run parks: no assessment cycles, no model

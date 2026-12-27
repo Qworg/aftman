@@ -255,6 +255,9 @@ including inside a herdr pane, with no herdr awareness at all.
     against another principal.
   - **`--no-daemon`** embeds the runtime in this process: no socket, no auto-start. It is the CI /
     script mode and is unchanged from M0.
+  - **`--escalation-timeout <SECONDS>`** (protocol `escalation_timeout_seconds`, `config`-free):
+    a parked `needs_human` run waits at most that long, then ends with the question recorded
+    (worker stopped, status `needs_human`, exit `3`). Default: wait indefinitely.
 - **`--resume-on-retry`** (protocol `resume_on_retry`; config `[workers] resume_on_retry = true`,
   in `config.toml` beside `[ensemble]` and `[web]`): a coding worker a `Retry` starts continues the
   session of the worker it replaces, where the backend can (`claude`, `agy`), and is sent a new

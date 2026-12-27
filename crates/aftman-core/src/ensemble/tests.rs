@@ -1239,7 +1239,11 @@ async fn worked_example_9_1_thin_evidence_is_measured_not_judged() {
     );
     assert!(rc.permitted, "decisively below: usable");
     assert!(!rc.at_least(0.75), "but the `>=` conjunct is false");
-    assert_eq!(s.select(&outcome.checks).name(), "StartWorker");
+    assert_eq!(
+        s.select(&outcome.checks).name(),
+        "Verify",
+        "the work looks complete and tests are insufficient, so a verifier is preferred"
+    );
     assert!(
         source.reframe_calls().is_empty(),
         "no second model was involved"
@@ -1690,6 +1694,7 @@ fn builtin_read_lists_match_the_rules() {
         required,
         Scenario::finish_ready(),
         Scenario::finish_ready().set(READY, 0.30),
+        Scenario::finish_ready().set(TESTS, 0.30),
         Scenario::finish_ready().set(NEEDS_VER, 0.90),
         Scenario::finish_ready().set(HUMAN, 0.97),
         Scenario::finish_ready().with_worker().set(STUCK, 0.97),
@@ -4753,7 +4758,10 @@ async fn an_earlier_accept_does_not_quiet_a_decisive_value_held_by_a_spent_budge
 async fn a_recheck_runs_r0_on_the_next_cycle_within_the_cap() {
     use crate::assessment::HumanDecision;
     // Decisively below with no rule acting on it: the ladder alone would never refresh.
+    // `implementation_complete` is below its threshold too, so the work-looks-complete
+    // verification rule does not read `tests_sufficient` here.
     let s = Scenario::finish_ready()
+        .set(IMPL, 0.30)
         .set(TESTS, 0.30)
         .selecting(TESTS, &["tests"]);
     let quiet = RecordedOpinionSource::new();
@@ -4780,6 +4788,7 @@ async fn a_recheck_runs_r0_on_the_next_cycle_within_the_cap() {
     // The cap still applies: with every refresh spent, the recheck refreshes nothing, says
     // so, and is still consumed.
     let mut capped = Scenario::finish_ready()
+        .set(IMPL, 0.30)
         .set(TESTS, 0.30)
         .selecting(TESTS, &["tests"])
         .answered(&[TESTS], &HumanDecision::ClaimComplete);

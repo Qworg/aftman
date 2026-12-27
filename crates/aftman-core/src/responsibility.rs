@@ -389,9 +389,11 @@ pub fn is_in_band(input: &PolicyInput<'_>, key: &CheckKey) -> bool {
 /// as `docs/05-responsibilities.md` §1 and §6.3.
 pub mod builtin {
     use super::{Check, Responsibility, Routing};
+    use crate::assessment::Resolution;
     use crate::directive::{Directive, Proposal, Stakes, SteerKind, priority};
     use crate::ids::{CheckId, CheckKey, ResponsibilityId, RuleId};
     use crate::job::VerifyPolicy;
+    use crate::observation::TestStatus;
     use crate::policy::PolicyInput;
 
     pub const COMPLETION: &str = "core.completion";
@@ -443,6 +445,14 @@ pub mod builtin {
             "core.verification:required",
             &[
                 (COMPLETION, "ready_to_finish"),
+                (COMPLETION, "requirements_satisfied"),
+                (VERIFICATION, "tests_sufficient"),
+            ],
+        ),
+        (
+            "core.verification:work-looks-complete",
+            &[
+                (COMPLETION, "implementation_complete"),
                 (COMPLETION, "requirements_satisfied"),
                 (VERIFICATION, "tests_sufficient"),
             ],
@@ -702,8 +712,20 @@ pub mod builtin {
             );
             // `needs_verification < t` is a *less-than*, so it goes through `check_lt`:
             // the direction-agnostic `permitted` matters here, and an in-band
-            // needs_verification must not satisfy this disjunct.
-            let verification_resolved = input.counters.verifier_completed
+            // needs_verification must not satisfy this disjunct. A completed verifier
+            // stands in for `tests_sufficient` as well: in a repository with no tests
+            // that check stays low no matter how complete the work is, and the verifier
+            // has already checked what the repository's own tests (if any) cannot
+            // (`docs/05-responsibilities.md` §6.2). `ready_to_finish` still carries a
+            // failing verdict, and the unresolved-uncertainty invariant still holds an
+            // in-band or contested tests_sufficient.
+            //
+            // A verifier does not stand in for a *failed* test run: when an observed test
+            // summary reports a failure, error or mixture, `tests_sufficient` has to hold
+            // on its own (and the verifier's report still reaches the next assessment).
+            // The stand-in is for a repository with no tests to run, not for red tests.
+            let verification_completed = input.counters.verifier_completed;
+            let verification_resolved = verification_completed
                 || input.check_lt(
                     &key(VERIFICATION, "needs_verification"),
                     rule_threshold(
@@ -712,8 +734,24 @@ pub mod builtin {
                         &key(VERIFICATION, "needs_verification"),
                     ),
                 );
+            let refresh_failed = input
+                .checks
+                .get(&key(VERIFICATION, "tests_sufficient"))
+                .is_some_and(|check| {
+                    matches!(&check.resolution, Resolution::EvidenceRefreshed {
+                        exit_code: Some(code),
+                        ..
+                    } if *code != 0)
+                });
+            let tests_failing = input.observation.tests.iter().any(|result| {
+                matches!(
+                    result.status,
+                    TestStatus::Failed | TestStatus::Errored | TestStatus::Mixed
+                )
+            }) || refresh_failed;
+            let tests_resolved = tests || (verification_completed && !tests_failing);
 
-            if ready && requirements && tests && verification_resolved {
+            if ready && requirements && tests_resolved && verification_resolved {
                 return vec![proposal(
                     &self.id,
                     "core.completion:thresholds-satisfied",
@@ -852,6 +890,36 @@ pub mod builtin {
                     "core.verification:warranted",
                     Directive::Verify {
                         reason: "independent verification is warranted".into(),
+                    },
+                    priority::VERIFY,
+                )];
+            }
+            // The model says the implementation and requirements look complete, but
+            // `tests_sufficient` is decisively short (a repository with no tests stays
+            // there however often a worker repeats the work). Prefer an independent
+            // verifier over another fresh worker: its report is the evidence the next
+            // assessment scores, and a completed verification can stand in for tests in
+            // the `Finish` precondition (`docs/05-responsibilities.md` §6.2).
+            let requirements = input.check_ge(
+                &key(COMPLETION, "requirements_satisfied"),
+                rule_threshold(
+                    input,
+                    &self.checks,
+                    &key(COMPLETION, "requirements_satisfied"),
+                ),
+            );
+            let tests_short = input.check_lt(
+                &key(VERIFICATION, "tests_sufficient"),
+                rule_threshold(input, &self.checks, &key(VERIFICATION, "tests_sufficient")),
+            );
+            if implemented && requirements && tests_short {
+                return vec![proposal(
+                    &self.id,
+                    "core.verification:work-looks-complete",
+                    Directive::Verify {
+                        reason: "the work looks complete but tests are not sufficient; \
+                                 independent verification can stand in"
+                            .into(),
                     },
                     priority::VERIFY,
                 )];
@@ -1070,6 +1138,7 @@ pub mod builtin {
             "core.completion:work-remains",
             "core.verification:warranted",
             "core.verification:required",
+            "core.verification:work-looks-complete",
             "core.worker-health:stuck",
             "core.worker-health:off-track",
             "core.worker-health:grace",

@@ -159,9 +159,11 @@ pub enum Resolution {
     Decisive,
     /// Deterministic evidence produced a fresh value from a real measurement.
     ///
-    /// `old_p` and `exit_code` are provenance for the log: what the value was before the
-    /// refresh, and how the provider's command exited. Neither is read by policy. Both
-    /// decode as `None` from a record written before they were carried.
+    /// `old_p` is provenance for the log: what the value was before the refresh. `exit_code`
+    /// is how the provider's command exited; both decode as `None` from a record written
+    /// before they were carried. Policy reads a nonzero `exit_code` on `tests_sufficient`
+    /// only to refuse letting a completed verifier stand in for a test command that failed
+    /// (`docs/05-responsibilities.md` §6.2).
     EvidenceRefreshed {
         new_p: f32,
         provider: EvidenceId,

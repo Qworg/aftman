@@ -1058,6 +1058,7 @@ pub fn documented_priorities() -> Vec<(&'static str, u16)> {
         ("core.completion:thresholds-satisfied", priority::FINISH),
         ("core.verification:warranted", priority::VERIFY),
         ("core.verification:required", priority::VERIFY),
+        ("core.verification:work-looks-complete", priority::VERIFY),
         (
             "core.completion:work-remains",
             priority::START_WORKER_COMPLETION,
@@ -2260,6 +2261,119 @@ mod tests {
         let decision = super::decide(&registry, &input(&o, &counters, &config, &checks), &[]);
         assert!(
             matches!(decision.selected, Directive::Finish { .. }),
+            "selected {:?}",
+            decision.selected
+        );
+    }
+
+    #[test]
+    fn work_that_looks_complete_with_insufficient_tests_prefers_a_verifier() {
+        // docs/05 §6.2/§6.3: a live job like "create HELLO.txt" in a repository with no
+        // tests scored implementation_complete 0.91, requirements_satisfied 0.81,
+        // tests_sufficient 0.28, needs_verification 0.59. The model judged no verifier
+        // needed, so work-remains started fresh workers until the limit and escalated.
+        // Once the work looks complete, a verifier is proposed instead.
+        let registry = crate::responsibility::ResponsibilityRegistry::builtin();
+        let o = observation();
+        let config = with_verify(crate::job::VerifyPolicy::WhenAsked);
+        // Decisive values, as with the ensemble disabled: the live run's
+        // implementation_complete 0.91 / requirements_satisfied 0.81 / tests_sufficient
+        // 0.28 / needs_verification 0.59 are the shape being reproduced.
+        let checks = checks_with_threshold(&[
+            ("core.completion", "implementation_complete", 0.95, 0.75),
+            ("core.completion", "requirements_satisfied", 0.95, 0.75),
+            ("core.completion", "ready_to_finish", 0.95, 0.75),
+            ("core.verification", "tests_sufficient", 0.28, 0.75),
+            ("core.verification", "needs_verification", 0.40, 0.65),
+        ]);
+        let before = Counters {
+            workers_run: 1,
+            attempts: 1,
+            ..Counters::default()
+        };
+        let decision = super::decide(&registry, &input(&o, &before, &config, &checks), &[]);
+        assert!(
+            matches!(decision.selected, Directive::Verify { .. }),
+            "selected {:?}",
+            decision.selected
+        );
+        assert!(
+            decision
+                .considered
+                .iter()
+                .any(|p| p.rule.as_str() == "core.verification:work-looks-complete"),
+            "{:?}",
+            decision.considered
+        );
+        assert!(
+            decision
+                .considered
+                .iter()
+                .any(|p| p.rule.as_str() == "core.completion:work-remains"),
+            "the worker fallback is still considered, just outranked"
+        );
+
+        // `verify = never` still means no verifier; the old path remains.
+        let never = with_verify(crate::job::VerifyPolicy::Never);
+        let decision = super::decide(&registry, &input(&o, &before, &never, &checks), &[]);
+        assert!(
+            matches!(decision.selected, Directive::StartWorker { .. }),
+            "selected {:?}",
+            decision.selected
+        );
+    }
+
+    #[test]
+    fn a_completed_verifier_stands_in_for_tests_sufficient_but_readiness_still_decides() {
+        let registry = crate::responsibility::ResponsibilityRegistry::builtin();
+        let o = observation();
+        let config = with_verify(crate::job::VerifyPolicy::WhenAsked);
+        let base_checks = checks_with_threshold(&[
+            ("core.completion", "implementation_complete", 0.95, 0.75),
+            ("core.completion", "requirements_satisfied", 0.95, 0.75),
+            ("core.completion", "ready_to_finish", 0.95, 0.75),
+            ("core.verification", "tests_sufficient", 0.28, 0.75),
+            ("core.verification", "needs_verification", 0.40, 0.65),
+        ]);
+        let verified = Counters {
+            workers_run: 2,
+            attempts: 1,
+            verifiers_run: 1,
+            verifier_completed: true,
+            verified_since_code: true,
+            verifiers_since_code: 1,
+            ..Counters::default()
+        };
+        let decision = super::decide(&registry, &input(&o, &verified, &config, &base_checks), &[]);
+        assert!(
+            matches!(decision.selected, Directive::Finish { .. }),
+            "a completed verification stands in for tests_sufficient: {:?}",
+            decision.selected
+        );
+
+        // Completion is not pass: a verifier whose report leaves the job not ready does
+        // not finish, because ready_to_finish still has to hold.
+        let mut not_ready = base_checks.clone();
+        not_ready.extend(checks(&[("core.completion", "ready_to_finish", 0.20)]));
+        let decision = super::decide(&registry, &input(&o, &verified, &config, &not_ready), &[]);
+        assert!(
+            !matches!(decision.selected, Directive::Finish { .. }),
+            "selected {:?}",
+            decision.selected
+        );
+        // Without a completed verifier, low tests still do not finish.
+        let unverified = Counters {
+            workers_run: 1,
+            attempts: 1,
+            ..Counters::default()
+        };
+        let decision = super::decide(
+            &registry,
+            &input(&o, &unverified, &config, &base_checks),
+            &[],
+        );
+        assert!(
+            !matches!(decision.selected, Directive::Finish { .. }),
             "selected {:?}",
             decision.selected
         );

@@ -270,6 +270,10 @@ pub struct RunStartParams {
     pub model: Option<String>,
     #[serde(default)]
     pub verify: Option<String>,
+    /// Optional limit in seconds on how long the run waits in `NeedsHuman` before ending
+    /// with the question recorded (status `needs_human`, exit 3). Sent only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation_timeout_seconds: Option<u64>,
     /// `--ensemble`: sets `ensemble.enabled = true` for this run over the daemon's
     /// `[ensemble]` table, whose other keys still apply. `false` leaves the table to decide.
     #[serde(default)]
@@ -316,6 +320,7 @@ impl RunStartParams {
             external_sandbox: false,
             model: None,
             verify: None,
+            escalation_timeout_seconds: None,
             ensemble: false,
             resume_on_retry: false,
             simulate_model: false,
@@ -767,6 +772,11 @@ impl Request {
                 if p.job.trim().is_empty() {
                     return Err(ProtocolError::invalid("job must not be empty"));
                 }
+                if p.escalation_timeout_seconds == Some(0) {
+                    return Err(ProtocolError::invalid(
+                        "escalation_timeout_seconds must be at least 1".to_owned(),
+                    ));
+                }
                 if let Some(kind) = &p.kind {
                     let ok = !kind.is_empty()
                         && kind.len() <= 32
@@ -1208,18 +1218,25 @@ mod tests {
             .keys()
             .map(String::as_str)
             .collect();
-        for newer in ["resume_on_retry", "env", "kind"] {
+        for newer in [
+            "resume_on_retry",
+            "env",
+            "kind",
+            "escalation_timeout_seconds",
+        ] {
             assert!(!keys.contains(&newer), "{newer} sent unused: {plain}");
         }
         let used = serde_json::to_value(RunStartParams {
             resume_on_retry: true,
             env: [("PATH".to_owned(), "/bin".to_owned())].into(),
             kind: Some("claude".to_owned()),
+            escalation_timeout_seconds: Some(60),
             ..RunStartParams::new("/r", "do it")
         })?;
         assert_eq!(used["resume_on_retry"], true);
         assert_eq!(used["env"]["PATH"], "/bin");
         assert_eq!(used["kind"], "claude");
+        assert_eq!(used["escalation_timeout_seconds"], 60);
         // And an absent key is the default on the way in.
         let back: RunStartParams = serde_json::from_value(plain)?;
         assert!(!back.resume_on_retry);

@@ -48,6 +48,9 @@ pub struct Cli {
 }
 
 #[derive(Subcommand, Debug)]
+// `RunArgs` carries every run flag; clap builds one subcommand value per process, so the
+// variant size has no meaning here.
+#[allow(clippy::large_enum_variant)]
 pub enum Command {
     /// Supervise a coding worker on one job.
     Run(RunArgs),
@@ -277,6 +280,11 @@ pub struct RunArgs {
     #[arg(long, value_parser = ["never", "when-asked", "always"], default_value = "when-asked")]
     pub verify: String,
 
+    /// Optional seconds a parked `needs_human` run waits before ending with the question
+    /// recorded (exit 3). Default: wait indefinitely.
+    #[arg(long, value_name = "SECONDS")]
+    pub escalation_timeout: Option<u64>,
+
     /// Enable the uncertainty band and the second-opinion path for this run. Turns on the
     /// `[ensemble]` table of config.toml (its other keys still apply); never turns it off.
     #[arg(long)]
@@ -468,6 +476,7 @@ impl RunArgs {
             external_sandbox: self.external_sandbox,
             model: self.model.clone(),
             verify: Some(self.verify.clone()),
+            escalation_timeout_seconds: self.escalation_timeout,
             ensemble: self.ensemble,
             resume_on_retry: self.resume_on_retry,
             simulate_model: self.simulate_model,
@@ -565,6 +574,7 @@ impl DemoArgs {
             external_sandbox: false,
             model: None,
             verify: "when-asked".to_owned(),
+            escalation_timeout: None,
             ensemble: false,
             resume_on_retry: false,
             simulate_model: true,
@@ -832,6 +842,7 @@ mod forwarded_env_tests {
             external_sandbox: false,
             model: None,
             verify: "when-asked".to_owned(),
+            escalation_timeout: None,
             ensemble: false,
             resume_on_retry: false,
             simulate_model: true,

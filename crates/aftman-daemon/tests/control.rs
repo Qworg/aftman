@@ -641,6 +641,34 @@ async fn cancel_terminates_the_worker_and_records_the_reason() -> TestResult {
 }
 
 #[tokio::test(start_paused = true)]
+async fn escalation_timeout_ends_a_parked_run_as_needs_human() -> TestResult {
+    let mut options = Options::new(Mode::Working);
+    options.tweak = Box::new(|c| c.escalation_timeout = Some(Duration::from_secs(30)));
+    let mut fx = launch(options).await?;
+    fx.worker_running().await;
+    until("a first assessment", || fx.model.calls() > 0).await;
+    fx.model.set(Mode::Escalate);
+    fx.needs_human(1).await?;
+    // Before the limit it is still parked, not ended.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(!fx.task.is_finished(), "still waiting inside the timeout");
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    let outcome = fx.finish().await?;
+    assert_eq!(outcome.status, FactoryStatus::NeedsHuman);
+    let state = fx.store.load(fx.run_id).await?;
+    assert_eq!(state.status, FactoryStatus::NeedsHuman);
+    assert!(
+        state.has_open_escalation(),
+        "the question is still recorded"
+    );
+    assert!(state.human_wait_ms >= 30_000, "{}", state.human_wait_ms);
+    let finished = fx.of_kind(EventKind::RunFinished);
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].payload["status"], "needs_human");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn cancel_works_while_waiting_for_a_human() -> TestResult {
     let mut fx = launch(Options::new(Mode::Working)).await?;
     fx.worker_running().await;

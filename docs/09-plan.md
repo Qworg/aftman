@@ -570,6 +570,12 @@ answer; the pane id is recorded as `artifact_ref` and deep-linkable.
 
 ## M7 — Ensemble S3 and S4
 
+**Status: S4 built (human channels), S3 pending.** The CLI `answer` command, TUI answer dialog,
+web escalation form and herdr notification are wired; `--escalation-timeout` (`RunConfig::escalation_timeout`)
+ends a parked `NeedsHuman` run with the question recorded, status `needs_human` and exit `3`
+(tested with paused time). The R1 independent judge (schema-mode tool-less judge, same-family
+warning, judge model recording, judge prompt/state hashing) is still to build.
+
 *Deliverable:* a cross-model judge can contest a check, and a human can answer an escalation from
 all three surfaces.
 
@@ -578,8 +584,8 @@ all three surfaces.
 | **S3 — R1**: judge in schema mode, tool-less, state fenced as data, verdict parsing | `aftman-core`, `aftman-workers` |
 | Same-family warning at startup; record judge model ids | `aftman-core` |
 | `state_digest` / `prompt_hash`; the judge never sees Jev's value or prior opinions | `aftman-core` |
-| **S4 — R3**: escalation channels (CLI prompt, TUI, web form, herdr notification) | all surfaces |
-| `NeedsHuman` as a terminal state after `escalation_timeout`; exit code 3 | `aftman-core`, `aftman-cli` |
+| **S4 — R3**: escalation channels (CLI prompt, TUI, web form, herdr notification) — **built** (CLI `answer`, TUI, web form, herdr notification from M6; no interactive prompt inside `aftman run`, which prints the answer command and exits 3) | all surfaces |
+| ~~`NeedsHuman` as a terminal state after `escalation_timeout`; exit code 3~~ — **built** (`--escalation-timeout` sets `RunConfig::escalation_timeout`; parked runs end as `needs_human`, exit 3) | `aftman-core`, `aftman-cli` |
 | Adversarial injection test | `aftman-core` |
 
 **Exit criteria:** a contest suppresses `Finish` and cannot stop work on its own; no judge receives

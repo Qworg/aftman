@@ -852,10 +852,9 @@ impl FactoryRuntime {
                 continue;
             }
 
-            if let Some(finish) = self.terminal_status(
-                state,
-                control.as_ref().is_some_and(ControlReceiver::has_human),
-            ) {
+            let human_available = control.as_ref().is_some_and(ControlReceiver::has_human)
+                && !self.escalation_timed_out(state, ls);
+            if let Some(finish) = self.terminal_status(state, human_available) {
                 // No exit path may leave a worker of this run alive, and no human wait
                 // may be left open: close both before the run is reported over.
                 self.end_human_wait(state, ls);
@@ -1498,6 +1497,36 @@ impl FactoryRuntime {
     /// can answer, so the run stops with the question recorded rather than proceeding
     /// on a guess. With one attached it is a wait state and the run keeps going. (A
     /// cancel-only channel, `RunControl::channel_without_human`, is not one.)
+    fn escalation_timed_out(&self, state: &RunState, ls: &Loop) -> bool {
+        if state.status != FactoryStatus::NeedsHuman {
+            return false;
+        }
+        let (Some(limit), Some(started)) = (self.deps.config.escalation_timeout, ls.wait_started)
+        else {
+            return false;
+        };
+        let Ok(limit) = time::Duration::try_from(limit) else {
+            return false;
+        };
+        self.now() - started >= limit
+    }
+
+    /// When a parked `NeedsHuman` run's escalation timeout expires, for the wait loop.
+    fn escalation_deadline(&self, state: &RunState, ls: &Loop) -> Option<tokio::time::Instant> {
+        if state.status != FactoryStatus::NeedsHuman {
+            return None;
+        }
+        let limit = time::Duration::try_from(self.deps.config.escalation_timeout?).ok()?;
+        let started = ls.wait_started?;
+        let remaining = limit - (self.now() - started);
+        if remaining <= time::Duration::ZERO {
+            return Some(self.instant());
+        }
+        Duration::try_from(remaining)
+            .ok()
+            .map(|d| self.instant() + d)
+    }
+
     fn terminal_status(&self, state: &RunState, has_control: bool) -> Option<FactoryStatus> {
         if state.status.is_terminal() {
             return Some(state.status);
@@ -1575,8 +1604,13 @@ impl FactoryRuntime {
             return Ok(());
         }
         let flush_at = unflushed.then_some(ls.next_flush_at);
+        let escalation_at = self.escalation_deadline(state, ls);
+        let wake_at = match (flush_at, escalation_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let timer = async move {
-            match flush_at {
+            match wake_at {
                 Some(at) => tokio::time::sleep_until(at).await,
                 None => std::future::pending().await,
             }

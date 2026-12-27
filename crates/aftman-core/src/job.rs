@@ -235,6 +235,11 @@ pub struct RunConfig {
     /// existed loads.
     #[serde(default)]
     pub resume_on_retry: bool,
+    /// How long a run may wait in `NeedsHuman` before ending with the question recorded
+    /// (`docs/02-lld.md` §7.1). `None` waits until answered, cancelled, or every control
+    /// handle is dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation_timeout: Option<Duration>,
     /// Traffic in `docs/01-hld.md` §9.
     pub obs_diff_chars: usize,
     pub obs_tail_chars: usize,
@@ -259,6 +264,7 @@ impl Default for RunConfig {
             steering_enabled: true,
             max_steers_per_worker: 1,
             resume_on_retry: false,
+            escalation_timeout: None,
             obs_diff_chars: 20_000,
             obs_tail_chars: 12_000,
             obs_events_history: 30,

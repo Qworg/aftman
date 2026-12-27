@@ -460,7 +460,7 @@ pub fn fast_config() -> RunConfig {
 ///   `"fail-create"`: its first append (`RUN_CREATED`) fails;
 ///   `"panic-model"`: the model panics in routing; `"panic-late"`: on its first
 ///   assessment, with a worker running; `"panic-factory"`: the factory itself panics;
-///   `"slow-build"`: the factory takes 300 ms; `"block-model"`: the model blocks a thread
+///   `"slow-build"`: the factory takes 300 ms, `"slower-build"`: 4 s; `"block-model"`: the model blocks a thread
 ///   in its first assessment until `block_release` is set.
 pub struct TestFactory {
     pub workers: Mutex<Vec<Arc<ScriptWorker>>>,
@@ -525,8 +525,10 @@ impl RuntimeFactory for TestFactory {
             params.verify.as_deref() != Some("panic-factory"),
             "the factory panicked (intentionally, in a test)"
         );
-        if params.verify.as_deref() == Some("slow-build") {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+        match params.verify.as_deref() {
+            Some("slow-build") => tokio::time::sleep(Duration::from_millis(300)).await,
+            Some("slower-build") => tokio::time::sleep(Duration::from_secs(4)).await,
+            _ => {}
         }
         let store: Arc<dyn RunStore> = match params.verify.as_deref() {
             Some("fail-append") => Arc::new(FailingStore::new(context.store.clone(), 5)),

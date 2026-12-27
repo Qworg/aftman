@@ -22,8 +22,9 @@
 //! through `worker_environment()`. The consequence, documented in docs/07 and 08: the
 //! daemon keeps the environment it was started with; `aftman stop` restarts it.
 //!
-//! Readiness is "the socket accepts a connection", polled with a short, growing
-//! interval for [`READY_TIMEOUT`]. Two CLIs racing to start a daemon both succeed:
+//! Readiness is "the daemon answers `daemon.status`", polled with a short, growing
+//! interval for [`READY_TIMEOUT`]. An accepted connection is not enough: the kernel queues
+//! one on a listener whose daemon is dying, and resets it a moment later. Two CLIs racing to start a daemon both succeed:
 //! each spawns one, the pid-file lock lets exactly one win, and the loser exits `0`
 //! (`AlreadyRunning`); both CLIs then connect to the winner. A daemon that is shutting
 //! down (it has stopped listening but still holds its lock while runs are cancelled) is
@@ -38,6 +39,8 @@ use tokio::time::Instant;
 use aftman_daemon::lifecycle::{
     DaemonPaths, DaemonPresence, LifecycleError, PathInputs, probe, probe_state_dir, resolve_paths,
 };
+
+use aftman_daemon::protocol::DaemonStatusResult;
 
 use crate::client::{Client, ClientConfig, ClientError};
 
@@ -244,6 +247,29 @@ pub async fn connect_existing(
     Client::connect_with(&paths.socket, config).await
 }
 
+/// Connect, and have the daemon answer a `daemon.status` before calling it running.
+///
+/// A connection lost before that answer means the listener belonged to a daemon that was on
+/// its way out, so it is reported as [`ClientError::NotRunning`]. Asking again is safe
+/// because `daemon.status` changes nothing; a caller's own request, which might, is only
+/// ever sent to a daemon that has answered.
+///
+/// # Errors
+/// As [`Client::connect_with`], and whatever a daemon that does answer says.
+pub async fn connect_answering(
+    paths: &DaemonPaths,
+    config: ClientConfig,
+) -> Result<(Client, DaemonStatusResult), ClientError> {
+    let mut client = connect_existing(paths, config).await?;
+    match client.status().await {
+        Ok(status) => Ok((client, status)),
+        Err(ClientError::Io(_) | ClientError::Closed) => {
+            Err(ClientError::NotRunning(paths.socket.clone()))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Wait while a daemon holds its lock but does not answer (starting up, or shutting
 /// down). Returns the last presence seen, which is not `Busy` unless `limit` ran out.
 pub async fn wait_while_busy(paths: &DaemonPaths, limit: Duration) -> DaemonPresence {
@@ -269,9 +295,9 @@ pub async fn wait_while_busy(paths: &DaemonPaths, limit: Duration) -> DaemonPres
 pub async fn ensure_daemon(
     paths: &DaemonPaths,
     starter: &Starter,
-) -> Result<Client, AutostartError> {
-    match Client::connect_with(&paths.socket, starter.client).await {
-        Ok(client) => return Ok(client),
+) -> Result<(Client, DaemonStatusResult), AutostartError> {
+    match connect_answering(paths, starter.client).await {
+        Ok(answering) => return Ok(answering),
         Err(error) if error.is_not_running() => {}
         Err(error) => return Err(error.into()),
     }
@@ -285,8 +311,8 @@ pub async fn ensure_daemon(
         }
         DaemonPresence::Running { .. } => {
             // It came up while we looked.
-            if let Ok(client) = Client::connect_with(&paths.socket, starter.client).await {
-                return Ok(client);
+            if let Ok(answering) = connect_answering(paths, starter.client).await {
+                return Ok(answering);
             }
         }
         DaemonPresence::NotRunning => {}
@@ -294,8 +320,8 @@ pub async fn ensure_daemon(
     if let Some(pid) = probe_state_dir(&starter.data_dir).await {
         // Our own socket is not answering and holds no lock, so this daemon is
         // somewhere else. (A daemon that is merely starting on our socket shows up as
-        // `Busy` above.)
-        if !matches!(probe(paths).await, DaemonPresence::Busy { .. }) {
+        // `Busy`, or as `Running` if it has just finished.)
+        if matches!(probe(paths).await, DaemonPresence::NotRunning) {
             return Err(AutostartError::StateDirOwned {
                 pid,
                 state_dir: starter.data_dir.clone(),
@@ -315,12 +341,12 @@ pub async fn ensure_daemon(
     let mut told = false;
     let mut pause = FIRST_POLL;
     loop {
-        match Client::connect_with(&paths.socket, starter.client).await {
-            Ok(client) => {
+        match connect_answering(paths, starter.client).await {
+            Ok(answering) => {
                 // Reap the child if it already finished (a lost race exits 0); a
                 // running daemon is left alone, which is the point.
                 let _ = child.try_wait();
-                return Ok(client);
+                return Ok(answering);
             }
             Err(error) if error.is_not_running() => {}
             Err(error) => return Err(error.into()),
@@ -347,7 +373,17 @@ pub async fn ensure_daemon(
                     }
                 }
             }
-            DaemonPresence::Running { .. } => quiet_since = now,
+            // Something accepts connections but has not answered on one. That is a daemon
+            // caught between two states, or one that never will: bounded either way.
+            DaemonPresence::Running { .. } => {
+                busy_since = None;
+                if now.duration_since(quiet_since) >= starter.ready_timeout {
+                    return Err(AutostartError::NotReady {
+                        after: starter.ready_timeout,
+                        log: starter.log_path(),
+                    });
+                }
+            }
             DaemonPresence::NotRunning => {
                 busy_since = None;
                 // A child that died with an error will never become ready. One that
@@ -573,6 +609,74 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.is_not_running(), "{error}");
+    }
+
+    /// A starter whose "daemon" exits non-zero at once (`sh serve ...` finds no script), so
+    /// a test can tell "went on to start one" from "gave up on the connection".
+    fn failing_starter(dir: &std::path::Path) -> Starter {
+        Starter {
+            exe: PathBuf::from("/bin/sh"),
+            locations: Locations::default(),
+            data_dir: dir.join("state"),
+            ready_timeout: Duration::from_millis(500),
+            shutdown_wait: Duration::from_secs(5),
+            client: ClientConfig::default(),
+            progress: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_daemon_that_dies_after_accepting_is_replaced_not_reported() {
+        // `kill -9` of a daemon, then a command at once: the listener still takes the
+        // connection, and resets it as the process goes. The command must start a new
+        // daemon, not fail with "connection reset by peer".
+        let dir = tempfile::Builder::new()
+            .prefix("aft")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = DaemonPaths::in_dir(dir.path());
+        let listener = tokio::net::UnixListener::bind(&paths.socket).unwrap();
+        let dying = tokio::spawn(async move {
+            let accepted = listener.accept().await;
+            drop(listener);
+            drop(accepted);
+        });
+        let error = ensure_daemon(&paths, &failing_starter(dir.path()))
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(error, AutostartError::Exited { .. }),
+            "it went on to start a daemon: {error}"
+        );
+        dying.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_socket_that_accepts_and_never_answers_is_given_up_on() {
+        // Whatever this is, it is not a daemon coming up. Without a bound the wait for one
+        // would never end, since something always "runs" there.
+        let dir = tempfile::Builder::new()
+            .prefix("aft")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = DaemonPaths::in_dir(dir.path());
+        let listener = tokio::net::UnixListener::bind(&paths.socket).unwrap();
+        let slammer = tokio::spawn(async move {
+            loop {
+                drop(listener.accept().await);
+            }
+        });
+        let error = tokio::time::timeout(
+            Duration::from_secs(20),
+            ensure_daemon(&paths, &failing_starter(dir.path())),
+        )
+        .await
+        .expect("bounded")
+        .err()
+        .unwrap();
+        assert!(matches!(error, AutostartError::NotReady { .. }), "{error}");
+        slammer.abort();
     }
 
     #[tokio::test]

@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::json;
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -575,15 +576,30 @@ impl Fake {
         let failures = Arc::new(Mutex::new(Vec::new()));
         let (o, f) = (opens.clone(), failures.clone());
         let task = tokio::spawn(async move {
-            let mut scripts = scripts.into_iter();
+            let mut scripts = scripts.into_iter().peekable();
             let mut held: Vec<JoinHandle<()>> = Vec::new();
             while let Ok((stream, _)) = listener.accept().await {
+                let (read, write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                // The client's presence probe connects and hangs up without a word, and it
+                // can land on a listener that has only just come up. A real daemon does not
+                // notice; a script that waits for a request must not be spent on it either.
+                let mut first = None;
+                if matches!(
+                    scripts.peek().and_then(|script| script.first()),
+                    Some(Step::ExpectOpen(_) | Step::RejectOpen(_))
+                ) {
+                    match lines.next_line().await {
+                        Ok(Some(line)) => first = Some(line),
+                        _ => continue,
+                    }
+                }
                 let Some(script) = scripts.next() else {
-                    drop(stream);
                     continue;
                 };
                 held.push(tokio::spawn(handle(
-                    stream,
+                    (lines, write),
+                    first,
                     script,
                     run_id,
                     o.clone(),
@@ -622,7 +638,8 @@ impl Drop for Fake {
 }
 
 async fn handle(
-    stream: UnixStream,
+    (mut lines, mut write): (Lines<BufReader<OwnedReadHalf>>, OwnedWriteHalf),
+    mut first: Option<String>,
     steps: Vec<Step>,
     run_id: RunId,
     opens: Arc<Mutex<Vec<u64>>>,
@@ -633,12 +650,14 @@ async fn handle(
             f.push(message);
         }
     };
-    let (read, mut write) = stream.into_split();
-    let mut lines = BufReader::new(read).lines();
     for step in steps {
         let sent = match step {
             Step::ExpectOpen(want) => {
-                let Ok(Some(line)) = lines.next_line().await else {
+                let line = match first.take() {
+                    Some(line) => Some(line),
+                    None => lines.next_line().await.ok().flatten(),
+                };
+                let Some(line) = line else {
                     fail("connection closed before subscription.open".into());
                     return;
                 };
@@ -669,7 +688,11 @@ async fn handle(
                 }
             }
             Step::RejectOpen(code) => {
-                let Ok(Some(line)) = lines.next_line().await else {
+                let line = match first.take() {
+                    Some(line) => Some(line),
+                    None => lines.next_line().await.ok().flatten(),
+                };
+                let Some(line) = line else {
                     return;
                 };
                 let Ok(envelope) = decode_request(&line) else {
@@ -718,7 +741,7 @@ async fn handle(
     let _ = lines.next_line().await;
 }
 
-async fn send(write: &mut tokio::net::unix::OwnedWriteHalf, message: &ServerMessage) -> bool {
+async fn send(write: &mut OwnedWriteHalf, message: &ServerMessage) -> bool {
     match encode_line(message) {
         Ok(line) => write.write_all(line.as_bytes()).await.is_ok(),
         Err(_) => false,

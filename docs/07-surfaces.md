@@ -90,6 +90,8 @@ aftman serve [--socket <path>] [--bind <addr>] [--print-url]   # foreground
   - **A daemon that is starting or shutting down** holds its lock without answering on the
     socket. `status` says so (with the pid, exit `1`); `stop` waits for it to be gone (up to 75 s)
     instead of saying "not running"; auto-start waits for it (up to 75 s) rather than racing it.
+    Auto-start and `status` count a daemon as running once it has answered `daemon.status`, not
+    when it accepts a connection: a daemon being killed still accepts for a moment, then resets.
   - **Files.** The state directory, `runs/`, `missions/` and `evidence-tmp/` are created `0700`
     and `daemon.log` `0600` on every path (embedded, foreground `serve`, auto-start); a directory
     the user already made is never chmodded (what aftman puts inside it is still private). The

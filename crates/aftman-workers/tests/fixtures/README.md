@@ -41,5 +41,6 @@ directory -> /home/user, request ids -> req_000. Nothing else was edited.
 ```
 
 Not recorded: a `pi` turn that fails *inside* the stream (an assistant message with
-`stopReason: "error"` and an `errorMessage`, seen live as a 429 usage-limit error). The decoder
-test for it derives one line from a recorded `message_end` and says so.
+`stopReason: "error"` and an `errorMessage`, seen live as a 429 usage-limit error), and a
+`claude --json-schema` verifier turn. The decoder test for a structured verdict derives its
+`structured_output` from the recorded `claude/print.jsonl` result event and says so.

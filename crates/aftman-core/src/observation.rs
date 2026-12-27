@@ -317,6 +317,11 @@ pub struct WorkerActivityExcerpt {
     /// of [`crate::activity::TERMINAL_ERROR_CHARS`]. Defaulted, so an older excerpt decodes.
     #[serde(default)]
     pub terminal_error: Option<String>,
+    /// The structured verdict a verifier returned under `--json-schema`, bounded for a model
+    /// (at most 16 items of 500 chars per list, confidence clipped to 0..=1). Evidence only;
+    /// never converted to a check probability. Defaulted, so an older excerpt decodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_result: Option<crate::activity::EvidenceResult>,
     pub aborted: Option<bool>,
     /// Lines that did not parse, and the total. A stream that is mostly unparsed means the
     /// backend's format moved, which is worth saying rather than showing an empty activity
@@ -356,6 +361,10 @@ impl WorkerActivityExcerpt {
                 .terminal_error
                 .as_deref()
                 .and_then(crate::activity::bound_terminal_error),
+            evidence_result: activity
+                .evidence_result
+                .as_ref()
+                .map(crate::activity::EvidenceResult::bounded),
             aborted: activity.aborted,
             unparsed_lines: activity.unparsed_lines,
             lines: activity.lines,
@@ -486,6 +495,7 @@ impl Observation {
                             "cost_usd": a.cost_usd,
                             "terminal_status": a.terminal_status,
                             "terminal_error": a.terminal_error,
+                            "evidence_result": a.evidence_result,
                             "aborted": a.aborted,
                             "unparsed_lines": a.unparsed_lines,
                             "lines": a.lines,
@@ -624,6 +634,10 @@ impl Observation {
             // else. Like the output, this costs nothing for a silent worker.
             "tool_calls": self.activity.as_ref().map(|a| a.tool_calls),
             "failed_tools": self.activity.as_ref().map(|a| a.failed_tools),
+            "evidence_result": self
+                .activity
+                .as_ref()
+                .and_then(|a| a.evidence_result.as_ref()),
             "history": self.history.iter().map(stable_worker_summary).collect::<Vec<_>>(),
             "git_status": self.git.status_short,
             "diff": self.git.diff_excerpt,
@@ -1402,6 +1416,57 @@ mod worker_evidence_tests {
         let name = &excerpt.tool_names[0];
         assert!(name.starts_with("read z"), "{name:?}");
         assert_eq!(name.chars().count(), crate::activity::TOOL_NAME_CHARS);
+    }
+
+    #[test]
+    fn a_verifier_evidence_result_reaches_the_model_bounded() {
+        use crate::activity::{EvidenceResult, VERIFIER_EVIDENCE_MAX_ITEMS, VerifierVerdict};
+        let long = "e".repeat(crate::activity::VERIFIER_EVIDENCE_ITEM_CHARS * 2);
+        let activity = StreamActivity {
+            evidence_result: Some(EvidenceResult {
+                verdict: VerifierVerdict::Fail,
+                evidence: vec![long.clone(); VERIFIER_EVIDENCE_MAX_ITEMS + 4],
+                unevaluated: vec!["could not run".into()],
+                confidence: 1.5,
+            }),
+            lines: 1,
+            ..StreamActivity::default()
+        };
+        let mut o = observation(None);
+        o.activity = Some(WorkerActivityExcerpt::from_activity(&activity));
+        let state = o.state_for(&super::default_evidence());
+        let result = &state["worker_activity"]["evidence_result"];
+        assert_eq!(result["verdict"], "fail");
+        assert_eq!(
+            result["evidence"].as_array().map(Vec::len),
+            Some(VERIFIER_EVIDENCE_MAX_ITEMS)
+        );
+        assert!(
+            result["evidence"][0]
+                .as_str()
+                .is_some_and(|s| s.chars().count()
+                    <= crate::activity::VERIFIER_EVIDENCE_ITEM_CHARS)
+        );
+        assert_eq!(result["unevaluated"][0], "could not run");
+        assert_eq!(result["confidence"], 1.0, "clipped to the documented range");
+        // Not a probability fed to Jev: no check's value or assessment changes.
+        assert!(!state.as_object().is_some_and(|m| m.contains_key("checks")));
+    }
+
+    #[test]
+    fn a_structured_verdict_counts_as_a_worker_having_produced_something() {
+        use crate::activity::{EvidenceResult, VerifierVerdict};
+        let activity = StreamActivity {
+            evidence_result: Some(EvidenceResult {
+                verdict: VerifierVerdict::Pass,
+                evidence: Vec::new(),
+                unevaluated: Vec::new(),
+                confidence: 1.0,
+            }),
+            lines: 1,
+            ..StreamActivity::default()
+        };
+        assert!(!activity.produced_nothing());
     }
 
     #[test]

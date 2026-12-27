@@ -206,7 +206,8 @@ pi --print --mode json --no-session -- <mission>
   which is why it is checked against recorded output rather than `--help` (§12 item 6).
 - The decoded summary is recorded on the worker (`WorkerRecord::activity`) and reaches the model as
   `worker_activity`: tool-call and failure counts, the distinct tool names, tokens, cost, the
-  backend's own terminal status, and its own reason for failing (`terminal_error`, below). The
+  backend's own terminal status, its own reason for failing (`terminal_error`, below), and a
+  verifier's structured `evidence_result` when the backend returned one. The
   status is a word, and is kept only as one: 1–64 characters of `[A-Za-z0-9_]` (every recorded
   status is), otherwise `unrecognized` (`activity::bound_terminal_status`, applied by the decoder
   and again by the projection). A tool name is the agent's text too: it is flattened to one line
@@ -433,8 +434,9 @@ kernel truncate it or the launch fail opaquely.
   never extended: it stays the backstop for a CLI that does not stop. Without `--print-timeout`,
   agy 1.5.25 waits for its background tasks with no limit of its own (its changelog), so the
   flag also bounds those. `aftman doctor` checks the flag against `--help` with the rest.
-- `--json-schema <schema|file>` constrains the **final** result only, and is used by aftman for the
-  *verifier* mission (§6), not for coding missions.
+- `--json-schema <schema|file>` constrains the **final** result only. `agy` accepts the flag,
+  but aftman does not send it to `agy` verifiers yet; the structured verifier mission is built
+  for `claude` (§5, §6) and `pi` has no equivalent flag.
 - `--conversation <id>` / `--continue` support resume, which is how a `Retry` reuses context when
   the operator enables it (`--resume-on-retry`). Default off: a retry with full context tends to
   repeat the same mistake. Recorded on agy 1.5.25 (`agy/session-first.jsonl`,
@@ -465,8 +467,12 @@ edits are accepted (the work is the point), and anything else that would prompt 
 rather than blocking. See §8.1 for the full posture mapping.
 
 - `-p/--print` is non-interactive; `--output-format stream-json` emits NDJSON.
-- `--json-schema <schema>` is available **only with `--print`** and is how the verifier mission is
-  constrained (§6).
+- `--json-schema <schema>` is available **only with `--print`**. Aftman passes it on verifier
+  turns (not coding turns) with the schema in `aftman_core::activity::VERIFIER_JSON_SCHEMA`; the
+  final `result` event's `structured_output` is parsed into an `EvidenceResult` and becomes
+  evidence in `worker_activity.evidence_result`, never a probability fed to Jev (§6). A malformed
+  structured answer is not recorded as a verdict (the log says so) and the verifier's prose still
+  stands as its report.
 - `--resume <session-id>`, `--continue`, `--fork-session`, and `--session-id` provide session
   continuity. `--bg/--background` starts a detached session and returns an id that can be resumed
   later. Recorded on claude 2.1.340 (`claude/session-first.jsonl`, `session-resumed.jsonl`): the
@@ -626,10 +632,16 @@ Rules:
   or one recording more than 200 000 paths beyond the index's own, is refused rather than
   compared partially
   ([08-security.md §3.2](08-security.md)), as is an index of more than 2 000 000 entries;
-- when the backend supports `--json-schema`, the verifier is asked for
-  `{"verdict": "pass"|"fail", "evidence": [...], "unevaluated": [...], "confidence": 0..1}` and
-  that answer becomes an `EvidenceResult`, not a probability fed to Jev. Jev still decides whether
-  the *run* is finished.
+- when the backend supports `--json-schema` (`claude` today), the verifier is asked for
+  `{"verdict": "pass"|"fail", "evidence": [...], "unevaluated": [...], "confidence": 0..1}`
+  (`activity::VERIFIER_JSON_SCHEMA`), and that answer becomes an `EvidenceResult`
+  (`verdict`, `evidence`, `unevaluated`, `confidence`), not a probability fed to Jev. It is
+  recorded on the worker's decoded stream and projected into `worker_activity.evidence_result`,
+  with each list capped at 16 items of at most 500 characters and confidence clipped to `0..=1`.
+  A requested field with the wrong type or an out-of-range value makes the structured answer
+  unusable rather than guessed at; the verifier's prose is still its report. A structured
+  verdict with no prose still counts as the worker having said something, so the verifier can
+  complete. Jev still decides whether the *run* is finished.
 
 A verifier that exits successfully and produces output that is not only whitespace has
 **completed** (`counters.verifier_completed`, until a code worker starts again): that satisfies the

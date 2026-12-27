@@ -35,6 +35,14 @@ use crate::subprocess::CommandSpec;
 /// rather than letting the kernel fail the launch opaquely.
 pub const MAX_ARG_BYTES: usize = 64 * 1024;
 
+/// Most entries in Claude's per-repository allowed-tool list (`[workers.claude.allowed_tools]`,
+/// docs/04-workers.md §8.1).
+pub const MAX_ALLOWED_TOOLS: usize = 32;
+
+/// Longest single Claude allowed-tool entry, in characters. Entries are operator-supplied
+/// permission patterns such as `Bash(python3 -m unittest:*)`, not shells.
+pub const MAX_ALLOWED_TOOL_CHARS: usize = 256;
+
 /// How a session accepts a mission and further guidance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -138,6 +146,10 @@ pub struct BackendOptions {
     /// Prefer a live-input mode where one exists. Only `pi` has one, and it changes the
     /// entire launch shape (`--mode rpc` versus `--print --mode json`).
     pub prefer_steering: bool,
+    /// Claude's per-repository tool allowlist, passed as `--allowedTools` under the
+    /// `sandboxed` posture (`docs/04-workers.md` §8.1). Each entry is a Claude tool
+    /// permission pattern such as `Bash(python3 -m unittest:*)`.
+    pub allowed_tools: Vec<String>,
     pub extra_args: Vec<String>,
 }
 
@@ -277,6 +289,43 @@ pub enum SpecError {
 
     #[error("a verifier never resumes a session")]
     VerifierResume,
+
+    #[error("claude's allowed-tools list has {count} entries, over the {limit} entry limit")]
+    TooManyAllowedTools { count: usize, limit: usize },
+
+    #[error("a claude allowed-tools entry is invalid: {reason}")]
+    InvalidAllowedTool { reason: &'static str },
+}
+
+/// Check Claude's per-repository allowed-tool list at both configuration and launch time.
+///
+/// The entries become literal argv elements (never a shell), but they are still bounded and
+/// checked for empty/control text so a config typo cannot turn into an opaque launch error.
+pub fn validate_allowed_tools(tools: &[String]) -> Result<(), SpecError> {
+    if tools.len() > MAX_ALLOWED_TOOLS {
+        return Err(SpecError::TooManyAllowedTools {
+            count: tools.len(),
+            limit: MAX_ALLOWED_TOOLS,
+        });
+    }
+    for tool in tools {
+        if tool.trim().is_empty() {
+            return Err(SpecError::InvalidAllowedTool {
+                reason: "an entry is empty",
+            });
+        }
+        if tool.chars().count() > MAX_ALLOWED_TOOL_CHARS {
+            return Err(SpecError::InvalidAllowedTool {
+                reason: "an entry is over 256 characters",
+            });
+        }
+        if tool.chars().any(char::is_control) {
+            return Err(SpecError::InvalidAllowedTool {
+                reason: "an entry contains a control character",
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Check the mission fits in one argv element.
@@ -433,6 +482,11 @@ pub fn claude(
             args.push("acceptEdits".to_owned());
             args.push("--permission-prompts".to_owned());
             args.push("none".to_owned());
+            if !options.allowed_tools.is_empty() {
+                validate_allowed_tools(&options.allowed_tools)?;
+                args.push("--allowedTools".to_owned());
+                args.extend(options.allowed_tools.iter().cloned());
+            }
         }
         PermissionMode::AutoApprove => {
             args.push("--permission-mode".to_owned());
@@ -568,7 +622,11 @@ pub fn validate(kind: WorkerKind, options: &BackendOptions) -> Result<(), SpecEr
             kind: "herdr:pane".to_owned(),
             reason: "herdr panes are driven by the herdr surface, not by a command line".to_owned(),
         }),
-        WorkerKind::Agy | WorkerKind::Claude | WorkerKind::Simulated => Ok(()),
+        WorkerKind::Claude => {
+            validate_allowed_tools(&options.allowed_tools)?;
+            Ok(())
+        }
+        WorkerKind::Agy | WorkerKind::Simulated => Ok(()),
     }
 }
 
@@ -705,6 +763,7 @@ pub fn preflight_spec(kind: WorkerKind, mission: &str) -> Option<Result<CommandS
         human_available: false,
         command_template: None,
         prefer_steering: false,
+        allowed_tools: vec!["Bash(preflight:*)".to_owned()],
         extra_args: Vec::new(),
     };
     // A limit and a session, so `agy`'s `--print-timeout` and each backend's resume flag
@@ -741,6 +800,7 @@ pub fn preflight_flags(kind: WorkerKind, mission: &str) -> Option<Result<Vec<Str
         effort: Some("medium".to_owned()),
         permissions: PermissionMode::Sandboxed,
         external_sandbox: true,
+        allowed_tools: vec!["Bash(preflight:*)".to_owned()],
         ..BackendOptions::default()
     };
     let verifier = match kind {
@@ -778,6 +838,7 @@ pub fn probe_spec(kind: WorkerKind, mission: &str) -> Option<Result<CommandSpec,
         human_available: false,
         command_template: None,
         prefer_steering: false,
+        allowed_tools: Vec::new(),
         extra_args: Vec::new(),
     };
     let turn = Turn::default();
@@ -804,6 +865,7 @@ pub fn rpc_probe_spec() -> CommandSpec {
         human_available: false,
         command_template: None,
         prefer_steering: true,
+        allowed_tools: Vec::new(),
         extra_args: Vec::new(),
     })
 }
@@ -1141,6 +1203,7 @@ mod tests {
         for expected in [
             "-p",
             "--permission-mode",
+            "--allowedTools",
             "--model",
             "--resume",
             "--no-session-persistence",
@@ -1186,6 +1249,71 @@ mod tests {
     }
 
     // ---- claude ------------------------------------------------------------
+
+    #[test]
+    fn claude_passes_the_sandboxed_allowlist_as_allowed_tools() -> Result<(), SpecError> {
+        let options = BackendOptions {
+            allowed_tools: vec![
+                "Bash(python3 -m unittest:*)".to_owned(),
+                "Bash(git diff:*)".to_owned(),
+            ],
+            ..opts()
+        };
+        let spec = claude("do it", &options, &Turn::default())?;
+        let position = spec
+            .args
+            .iter()
+            .position(|a| a == "--allowedTools")
+            .ok_or(SpecError::EmptyTemplate)?;
+        assert_eq!(
+            &spec.args[position + 1..position + 3],
+            ["Bash(python3 -m unittest:*)", "Bash(git diff:*)"]
+        );
+        // Still after the posture flags and before the mission separator.
+        assert!(position < spec.args.iter().position(|a| a == "--").unwrap_or(0));
+        Ok(())
+    }
+
+    #[test]
+    fn claude_ignores_the_allowlist_when_prompts_are_not_denied() -> Result<(), SpecError> {
+        let options = BackendOptions {
+            allowed_tools: vec!["Bash(python3 -m unittest:*)".to_owned()],
+            ..auto()
+        };
+        let spec = claude("do it", &options, &Turn::default())?;
+        assert!(!spec.args.iter().any(|a| a == "--allowedTools"));
+        Ok(())
+    }
+
+    #[test]
+    fn claude_rejects_an_empty_control_or_oversized_allowlist_entry() {
+        for tool in [
+            String::new(),
+            "   ".to_owned(),
+            "Bash(echo\nhi)".to_owned(),
+            "x".repeat(super::MAX_ALLOWED_TOOL_CHARS + 1),
+        ] {
+            let options = BackendOptions {
+                allowed_tools: vec![tool],
+                ..opts()
+            };
+            assert!(
+                matches!(
+                    claude("do it", &options, &Turn::default()),
+                    Err(SpecError::InvalidAllowedTool { .. })
+                ),
+                "must reject"
+            );
+        }
+        let many = BackendOptions {
+            allowed_tools: vec!["Edit".to_owned(); super::MAX_ALLOWED_TOOLS + 1],
+            ..opts()
+        };
+        assert!(matches!(
+            claude("do it", &many, &Turn::default()),
+            Err(SpecError::TooManyAllowedTools { .. })
+        ));
+    }
 
     #[test]
     fn claude_denies_by_default_rather_than_blocking() -> Result<(), SpecError> {

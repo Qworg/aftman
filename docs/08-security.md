@@ -170,6 +170,12 @@ mode = "sandboxed"   # sandboxed | auto-approve | interactive
 
 The table is design and refused today ([04-workers.md §8](04-workers.md)); the posture is the
 run's `--permissions` flag, and `--external-sandbox` is the assertion of external isolation.
+The one permission setting read from `config.toml` today is the operator's per-repository
+Claude allowlist, `[workers.claude.allowed_tools]` ([04-workers.md §8.1](04-workers.md)). It
+lives in the user's configuration, not in the repository, is passed as `--allowedTools` only
+under `sandboxed`, is bounded/validated at load, and is recorded in the run's `launch` map. It
+grants only the exact tool patterns listed; every other shell command still prompts and is
+denied. A repository cannot grant itself commands through it.
 
 - `sandboxed` (default) passes the backend's own sandbox flag where one exists.
 - `auto-approve` passes the backend's skip-permissions flag. Requires

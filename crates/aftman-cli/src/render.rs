@@ -470,6 +470,15 @@ pub fn timeline_lines(events: &[EventEnvelope]) -> Vec<String> {
 /// escalation's question can be 2 KiB.
 const ENSEMBLE_LINE_CHARS: usize = 300;
 
+/// A margin read from an event payload, rounded to four decimals before display: the event
+/// stores an `f32` in JSON and prints widened (`0.15000000596046448`) without this.
+fn rounded_margin(value: &Value) -> String {
+    value.as_f64().map_or_else(
+        || value.to_string(),
+        |m| format!("{}", (m * 10_000.0).round() / 10_000.0),
+    )
+}
+
 /// `aftman decisions`: every selection, suppression, and ensemble resolution.
 #[must_use]
 pub fn decision_lines(events: &[EventEnvelope]) -> Vec<String> {
@@ -499,7 +508,7 @@ pub fn decision_lines(events: &[EventEnvelope]) -> Vec<String> {
                     "[{:>4}] ensemble enabled={} margin={} unresolved={unresolved}",
                     event.seq.get(),
                     event.payload["enabled"],
-                    event.payload["margin"]
+                    rounded_margin(&event.payload["margin"])
                 ));
                 // Per check: the triggers, the refresh, the limits that stopped the
                 // ladder, and the escalation (`docs/07-surfaces.md` §4). Text from the
@@ -608,6 +617,20 @@ mod tests {
         assert_eq!(marker(EventKind::ModelError), "!");
         assert_eq!(marker(EventKind::EscalationRaised), "?");
         assert_eq!(marker(EventKind::WorkerStarted), ">");
+    }
+
+    #[test]
+    fn a_margin_in_decisions_is_rounded_from_its_f32_widening() {
+        let event = event(
+            5,
+            EventKind::EnsembleResolved,
+            json!({"enabled": false, "margin": 0.15000000596046448, "unresolved": []}),
+        );
+        let lines = decision_lines(&[event]);
+        assert_eq!(
+            lines,
+            vec!["[   5] ensemble enabled=false margin=0.15 unresolved=0"]
+        );
     }
 
     #[test]

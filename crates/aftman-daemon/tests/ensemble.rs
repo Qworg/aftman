@@ -522,7 +522,8 @@ async fn a_disabled_ensemble_selects_exactly_what_it_did_before() -> TestResult 
     let expected = include_str!("fixtures/disabled_ensemble_trace.txt");
     assert_eq!(
         actual, expected,
-        "a disabled run must decide exactly as before"
+        "the disabled trace must stay byte-exact; it changes only when policy does \
+         (updated for core.verification:work-looks-complete)"
     );
 
     // And it adds no ensemble events: nothing is triggered, refreshed, or asked.
@@ -734,7 +735,11 @@ async fn worked_example_9_1_a_failing_refresh_keeps_the_run_from_finishing() -> 
     assert!((new_p - 0.08).abs() < f32::EPSILON);
     assert_eq!(exit_code, &Some(1));
     assert!(entry.decisive && entry.permitted, "decisive, and below");
-    assert_eq!(fx.selected_after(*seq).as_deref(), Some("StartWorker"));
+    assert_eq!(
+        fx.selected_after(*seq).as_deref(),
+        Some("Verify"),
+        "work looks complete and tests failed, so a verifier is preferred to another worker"
+    );
     Ok(())
 }
 

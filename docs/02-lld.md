@@ -1325,6 +1325,11 @@ resume_on_retry = false     # read (M8); docs/04-workers.md §2.1
 # default = "pi"            # design: refused until built
 # terminate_grace_ms = 5000 # design: refused until built
 
+[workers.claude.allowed_tools]
+# Operator allowlist for claude under the `sandboxed` posture, keyed by canonical repo path
+# (read (M8); docs/04-workers.md §8.1). Each value is a Claude tool permission pattern.
+# "/home/me/project" = ["Bash(python3 -m unittest:*)"]
+
 [ensemble]
 enabled = false             # see docs/06-ensemble.md; false ⇒ exact upstream thresholds
 uncertainty_margin = 0.15
@@ -1377,8 +1382,10 @@ Config is parsed with `deny_unknown_fields` so a typo is an error, not a silent 
 (`$XDG_CONFIG_HOME/aftman/config.toml`, else `~/.config/aftman/config.toml`) is read by three
 loaders, each with `deny_unknown_fields` on its own table. The web surface reads `[web]` at
 `aftman serve`. The run factory reads `[workers]` at every run start (`factory::load_workers_from`),
-of which only `resume_on_retry` is built: the other keys sketched above (`default`,
-`terminate_grace_ms`) and in doc 04 §8 are refused as unknown until they are. The web and ensemble
+of which `resume_on_retry` and `[workers.claude.allowed_tools]` are built: the other keys
+sketched above (`default`, `terminate_grace_ms`) and in doc 04 §8 are refused as unknown until
+they are. The allowlist table is validated when read (absolute repository keys, at most 32
+entries of 256 characters each, no empty entries or control characters). The web and ensemble
 loaders accept the other two tables unread and refuse any other table. The run factory reads
 `[ensemble]` at every run start (`EnsembleSettings::from_config_toml`, validated by `EnsembleSettings::validate()`; a
 typo, an out-of-range value, or `[ensemble.judge]` before S3 is a fatal `invalid_config` that names
@@ -1390,8 +1397,9 @@ credentials `TYPESAFE_*`), the bundled responsibility definitions and evidence p
 with `deny_unknown_fields`), and compiled defaults for the remaining sections: `[obs]` is
 `ObsCaps::default()`, `[runtime]` is `RunConfig::default()`, `[jev.budget]` is the budget module's
 constants. `[jev]`, `[jev.budget]`, `[obs]`, `[runtime]` and `[herdr]`, and every `[workers]` key
-but `resume_on_retry`, are **designed but not yet read**, and are refused if present rather than
-silently ignored. `aftman doctor` prints `[workers] resume_on_retry` under `retries`. A
+but `resume_on_retry` and `[workers.claude.allowed_tools]`, are **designed but not yet read**,
+and are refused if present rather than silently ignored. `aftman doctor` prints
+`[workers] resume_on_retry` under `retries` and validates the allowlist with the rest of `[workers]`. A
 `config.toml` that is not TOML at all is one error about the file, with its line
 (`FactoryError::Syntax`), from whichever run-factory reader meets it first, never an error in a
 table that reader wanted; `doctor` shows it once, under `ensemble`, and says `not read` under

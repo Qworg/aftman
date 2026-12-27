@@ -665,10 +665,10 @@ mode = "sandboxed"     # sandboxed | auto-approve | interactive
 
 **Status (M8): the posture is chosen per run, not in `config.toml`.** `[workers.permissions]`,
 `[workers.pi]` and `[workers] trust_project_config` below are design: the `[workers]` reader reads
-only `resume_on_retry` and refuses every other key as unknown (`invalid_config`,
-[02-lld.md §12](02-lld.md)). What works today is the run's own flags: `--permissions
-sandboxed|auto-approve|interactive` (the run request's `permissions`) and `--external-sandbox`
-(its `external_sandbox`).
+`resume_on_retry` and `[workers.claude.allowed_tools]` (§8.1), and refuses every other key as
+unknown (`invalid_config`, [02-lld.md §12](02-lld.md)). What works today for the posture is the
+run's own flags: `--permissions sandboxed|auto-approve|interactive` (the run request's
+`permissions`) and `--external-sandbox` (its `external_sandbox`).
 
 ### 8.1 Per-backend permission mapping
 
@@ -681,6 +681,27 @@ pretending:
 | `sandboxed` (**default**) | *not expressible by a flag* | `--sandbox` | `--permission-mode acceptEdits --permission-prompts none` |
 | `auto-approve` | pi's modes are already non-interactive | `--dangerously-skip-permissions` | `--permission-mode bypassPermissions` |
 | `interactive` | no flag | no flag | no flag |
+
+**Claude's sandboxed shell allowlist is an operator setting, per repository.** Under
+`sandboxed`, Claude accepts edits and denies every shell command that would prompt, which includes
+the tests a job needs to run. The operator can allow specific Claude tool patterns for a repository
+in `config.toml`:
+
+```toml
+[workers.claude.allowed_tools]
+# Keyed by the repository's canonical path (as `aftman run --repo` resolves it).
+"/home/me/project" = [
+  "Bash(python3 -m unittest:*)",
+  "Bash(git diff:*)",
+]
+```
+
+The entries are passed literally as `--allowedTools` values only under the `sandboxed` posture
+(`auto-approve` and `interactive` do not use the flag), are capped at 32 entries of 256 characters
+each, and reject empty entries and control characters. The list is in the **user's** configuration,
+never a file in the repository, so a cloned repository cannot grant itself commands. When an
+allowlist applies, the run records it in `RUN_CREATED` under `launch.claude_allowed_tools`.
+`aftman doctor` validates the table and reports an invalid entry before a run starts.
 
 `pi` has neither a sandbox flag nor a tool-permission flag. Its `--approve` / `--no-approve` govern
 trust of *project-local files* (AGENTS.md, extensions, skills), not tool permissions. So `sandboxed`

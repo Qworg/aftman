@@ -27,7 +27,7 @@ overridable from `$XDG_CONFIG_HOME/aftman/responsibilities/`.
 | Responsibility | `always` | Checks | Threshold | Rule ids and directives (priority) |
 | --- | --- | --- | --- | --- |
 | `core.completion` | yes | `implementation_complete`, `requirements_satisfied`, `ready_to_finish` | 0.75 | `:retry-stopped` → `Retry` (800); `:thresholds-satisfied` → `Finish` (700); `:work-remains` → `StartWorker` (500) |
-| `core.verification` | yes | `tests_sufficient`, `needs_verification` | 0.75 / 0.65 | `:warranted` → `Verify` (600); `:required` → `Verify` (600), only under `verify = "always"` |
+| `core.verification` | yes | `tests_sufficient`, `needs_verification` | 0.75 / 0.65 | `:warranted` → `Verify` (600); `:required` → `Verify` (600), only under `verify = "always"`; `:work-looks-complete` → `Verify` (600) when the work looks complete and tests are insufficient |
 | `core.worker-health` | yes | `meaningful_progress`, `worker_stuck`, `work_off_track` | — / 0.80 / 0.80 | `:stuck`, `:off-track` → `Steer` or `Stop` (900) |
 | `repository.instructions` | yes | `agents_md_drift` | 0.80 | `:drift` → `Steer` or `Stop` (900) |
 | `core.human-escalation` | yes | `needs_human` | 0.80 | `:needs-human` → `Escalate` (1000) |
@@ -483,7 +483,8 @@ Applied before any priority comparison. They cannot be overridden by a score:
 ```text
 ready_to_finish        >= 0.75  and  permitted
 requirements_satisfied >= 0.75  and  permitted
-tests_sufficient       >= 0.75  and  permitted
+( tests_sufficient >= 0.75 and permitted
+  or ( verification_completed and no observed test failure ) )
 and ( verification_completed  or  ( needs_verification < 0.65  and  permitted ) )
 and no worker is active
 ```
@@ -496,7 +497,15 @@ verifier produces evidence and its verdict never short-circuits policy, and is s
 most recent worker's output, which every following assessment is shown, and the three conjuncts
 above are scored over it. A verifier that reports FAIL satisfies this disjunct and nothing else;
 `ready_to_finish`, shown the failure, carries it, and the run does not finish
-(`a_failing_verdict_does_not_finish_through_the_verification_disjunct`). A verifier that failed,
+(`a_failing_verdict_does_not_finish_through_the_verification_disjunct`).
+
+A completed verifier also **stands in for `tests_sufficient`** when no observed test summary
+reports a failure, error or mixture, and when a decision-refreshed `tests_sufficient` did not
+come from a command that exited nonzero: a repository with no tests keeps `tests_sufficient` low
+however often a worker repeats the work, and the verifier has checked what the repository's own
+tests (if any) cannot. A failing test run still blocks the stand-in — the test command's failure
+is not overridden by a verifier — and `ready_to_finish`, shown a failing verifier report, still
+carries the verdict. A verifier that failed,
 timed out, was stopped, or said nothing — no output, or only whitespace — has not completed, and
 nor has one that modified the repository, or whose tree could not be compared before and after
 ([04-workers.md §6](04-workers.md)): its report is about a tree it made. A
@@ -544,9 +553,19 @@ priority  directive      rule id                             source
  600      Verify         core.verification:warranted          needs_verification >= 0.65
  600      Verify         core.verification:required           verify = always, no verifier completed since the last code worker,
                                                               ready_to_finish, requirements_satisfied, tests_sufficient hold
+ 600      Verify         core.verification:work-looks-complete implementation_complete and requirements_satisfied hold,
+                                                              tests_sufficient decisively below threshold, no verifier since the code
  500      StartWorker    core.completion:work-remains         no worker, thresholds unmet
    0      Continue       runtime:default
 ```
+
+`core.verification:work-looks-complete` is the live-run lesson (`docs/live/2026-12-08/NOTES.md`):
+when the model says the implementation and requirements look complete but tests are insufficient
+(often because the repository has no tests), policy starts an independent verifier instead of
+another fresh coding worker. The verifier's report is scored by the next assessment, and a
+completed verification can then carry the `Finish` as above. `verify = "never"` still suppresses
+it, and once a verifier has run for the current code it is not proposed again until a code worker
+starts.
 
 Tie-break order: priority desc → stakes (High first) → responsibility id → **rule id**. Because
 every rule — built-in included — has a unique id (§1), this is a total order with no ties, which is

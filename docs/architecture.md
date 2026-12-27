@@ -611,7 +611,7 @@ The priority table (authoritative copy in
  800  Retry        core.completion:retry-stopped
  750  StartWorker  quality.documentation:insufficient
  700  Finish       core.completion:thresholds-satisfied
- 600  Verify       core.verification:warranted · :required
+ 600  Verify       core.verification:warranted · :required · :work-looks-complete
  500  StartWorker  core.completion:work-remains
    0  Continue     runtime:default
 ```

@@ -1187,7 +1187,7 @@ evidence   only worker_output ("3 passed") — no command evidence
 - Fresh observation, fresh Jev call: `tests_sufficient = 0.08`, decisive.
 - `EvidenceRefreshed { old_p: 0.71, new_p: 0.08, provider: "tests", exit_code: 1 }`. The refreshed
   measurement is decisively below `t`, so `permitted = true` but the `>=` comparator is false.
-- The directive stays `StartWorker`. The worker's claim was false and the run did not finish.
+- The directive is `Verify` (the work looks complete but tests are insufficient, so an independent verifier is preferred over another worker). The failing test command is still not overridden by the verifier, and the run did not finish on the claim.
 
 This is the case the ensemble exists for, and no second model was involved.
 

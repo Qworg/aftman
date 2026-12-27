@@ -105,13 +105,26 @@ pub enum FactoryError {
 /// applied. Only what is built is read; the other keys `docs/04-workers.md` §8 sketches
 /// (`trust_project_config`, `[workers.permissions]`, `[workers.pi]`) are refused until
 /// they are.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerSettings {
     /// A retry's coding worker continues the session of the worker it replaces
     /// (`docs/04-workers.md` §2.1). Off by default.
     #[serde(default)]
     pub resume_on_retry: bool,
+    /// Claude-specific worker settings (`docs/04-workers.md` §8.1).
+    #[serde(default)]
+    pub claude: ClaudeWorkerSettings,
+}
+
+/// The `[workers.claude]` table: Claude's sandboxed-posture allowlist.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaudeWorkerSettings {
+    /// Operator tool-permission patterns keyed by the repository's canonical path, passed
+    /// to Claude as `--allowedTools` under `sandboxed` (`docs/04-workers.md` §8.1).
+    #[serde(default)]
+    pub allowed_tools: BTreeMap<String, Vec<String>>,
 }
 
 /// `config.toml` as the worker settings read it: `[workers]`, every other table left to
@@ -312,12 +325,15 @@ impl CliFactory {
         }
 
         let mut config = run_config(params)?;
+        let worker_settings = load_workers_from(self.inputs.config_file.as_deref())
+            .map_err(|e| config_error(e.to_string()))?;
         // `--resume-on-retry` turns it on for this run; it never turns off the file's setting.
-        config.resume_on_retry |= load_workers_from(self.inputs.config_file.as_deref())
-            .map_err(|e| config_error(e.to_string()))?
-            .resume_on_retry;
+        config.resume_on_retry |= worker_settings.resume_on_retry;
         config.resume_on_retry |= params.resume_on_retry;
         let mut options = backend_options(params, self.human_available)?;
+        if config.worker == WorkerKind::Claude {
+            options.allowed_tools = claude_allowed_tools(&worker_settings, &params.repo);
+        }
         let mut launch = BTreeMap::new();
         let (model, jev_budget) = self.build_model(params.simulate_model, &mut launch)?;
         crate::statedir::ensure(&self.data_dir)
@@ -365,6 +381,12 @@ impl CliFactory {
             "external_sandbox".to_owned(),
             params.external_sandbox.to_string(),
         );
+        if !options.allowed_tools.is_empty() {
+            launch.insert(
+                "claude_allowed_tools".to_owned(),
+                options.allowed_tools.join(", "),
+            );
+        }
         launch.insert(
             "steering".to_owned(),
             if worker.supports_steering() {
@@ -678,6 +700,7 @@ fn backend_options(
         human_available,
         command_template: params.cmd.clone(),
         prefer_steering: params.steer,
+        allowed_tools: Vec::new(),
         extra_args: Vec::new(),
     })
 }
@@ -795,7 +818,42 @@ pub fn load_workers_from(path: Option<&Path>) -> Result<WorkerSettings, FactoryE
         path: path.to_owned(),
         message: e.message().to_owned(),
     })?;
-    Ok(file.workers.unwrap_or_default())
+    let workers = file.workers.unwrap_or_default();
+    for (repo, tools) in &workers.claude.allowed_tools {
+        if !Path::new(repo).is_absolute() {
+            return Err(FactoryError::Workers {
+                path: path.to_owned(),
+                message: format!(
+                    "[workers.claude.allowed_tools]: repository key `{repo}` is not an absolute path"
+                ),
+            });
+        }
+        aftman_workers::backends::validate_allowed_tools(tools).map_err(|error| {
+            FactoryError::Workers {
+                path: path.to_owned(),
+                message: format!("[workers.claude.allowed_tools] `{repo}`: {error}"),
+            }
+        })?;
+    }
+    Ok(workers)
+}
+
+/// Claude's allowed tools for one repository, from `[workers.claude.allowed_tools]`.
+///
+/// Keys are matched after resolving symlinks on both sides, because the client canonicalises
+/// `--repo` before sending it. A key that does not resolve is compared as written.
+fn claude_allowed_tools(settings: &WorkerSettings, repo: &Path) -> Vec<String> {
+    let repo = std::fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
+    settings
+        .claude
+        .allowed_tools
+        .iter()
+        .find(|(key, _)| {
+            let key = Path::new(key);
+            std::fs::canonicalize(key).unwrap_or_else(|_| key.to_path_buf()) == repo
+        })
+        .map(|(_, tools)| tools.clone())
+        .unwrap_or_default()
 }
 
 /// The ensemble settings for one run: the `[ensemble]` table, with `--ensemble` (the
@@ -1340,6 +1398,57 @@ mod tests {
         );
         let (work, clean) = factory();
         assert!(clean.prepare(&params(work.path()), context()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn claude_allowed_tools_are_keyed_by_canonical_repo_and_recorded() {
+        let (work, factory) = factory_with(FactoryInputs::empty(), Mode::Embedded);
+        let repo = std::fs::canonicalize(work.path()).unwrap();
+        let (_cfg, path) = config_file(&format!(
+            "[workers.claude.allowed_tools]\n\"{}\" = [\"Bash(python3 -m unittest:*)\", \"Bash(git diff:*)\"]\n",
+            repo.display()
+        ));
+        let factory = CliFactory::new(
+            factory.data_dir().to_path_buf(),
+            FactoryInputs {
+                config_file: Some(path.clone()),
+                ..FactoryInputs::empty()
+            },
+            Mode::Embedded,
+        );
+        let mut p = params(work.path());
+        p.worker = Some("claude".into());
+        let prepared = factory.prepare(&p, context()).await.unwrap();
+        assert_eq!(
+            launch_value(&prepared, "claude_allowed_tools").as_deref(),
+            Some("Bash(python3 -m unittest:*), Bash(git diff:*)")
+        );
+
+        // A different repository gets no allowlist.
+        let other = tempfile::tempdir().unwrap();
+        let settings = load_workers_from(Some(&path)).unwrap();
+        assert!(
+            claude_allowed_tools(&settings, other.path()).is_empty(),
+            "only the configured repository is matched"
+        );
+
+        // Bad keys and entries are refused when the table is read, naming the key.
+        for (text, needle) in [
+            (
+                "[workers.claude.allowed_tools]\n\"relative/repo\" = [\"Edit\"]\n",
+                "absolute",
+            ),
+            (
+                "[workers.claude.allowed_tools]\n\"/tmp/r\" = [\"Bash(echo\\nhi)\"]\n",
+                "control character",
+            ),
+            ("[workers]\nclaude = { allowed = [\"Edit\"] }\n", "allowed"),
+        ] {
+            let (_d, bad) = config_file(text);
+            let error = load_workers_from(Some(&bad)).unwrap_err().to_string();
+            assert!(error.contains(needle), "expected {needle:?} in {error}");
+            assert!(error.contains("[workers]"), "{error}");
+        }
     }
 
     #[tokio::test]

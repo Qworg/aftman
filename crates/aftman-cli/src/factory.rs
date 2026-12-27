@@ -612,6 +612,12 @@ impl CliFactory {
         let jev_budget = settings.budget;
         launch.insert("supervisor".to_owned(), "jev".to_owned());
         launch.insert("model".to_owned(), view.model);
+        if !settings.fallback_models.is_empty() {
+            launch.insert(
+                "fallback_models".to_owned(),
+                settings.fallback_models.join(", "),
+            );
+        }
         launch.insert("base_url".to_owned(), view.base_url);
         launch.insert("loopback".to_owned(), view.loopback.to_string());
         let transport = Arc::new(aftman_jev::ReqwestTransport::new());

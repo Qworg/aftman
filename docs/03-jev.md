@@ -20,6 +20,7 @@ GET  {base_url}/v1/models          # listing only; not an auth probe on all prov
 | API key | `TYPESAFE_API_KEY` | — (required) |
 | Base URL | `TYPESAFE_BASE_URL` | `https://api.typesafe.ai` |
 | Model | `TYPESAFE_DEFAULT_MODEL` / `AFTMAN_JEV_MODEL` | `jev-latest` |
+| Ordered model list | `AFTMAN_JEV_MODELS` (comma-separated, overrides the single model when set) | — |
 
 Provider selection is by base URL only. That is the whole of "or an equivalent model":
 
@@ -30,6 +31,14 @@ Provider selection is by base URL only. That is the whole of "or an equivalent m
 | Any compatible endpoint | operator-supplied | must implement `POST /v1/systemone` |
 
 Set the matching key and URL together. Never include `/v1` or the full endpoint in the base URL.
+
+`AFTMAN_JEV_MODELS` is an ordered list within that one provider, e.g.
+`AFTMAN_JEV_MODELS=jev-strong,jev-latest`. Entries are trimmed and de-duplicated, at most 16
+models of at most 128 characters each. The first is the primary; later entries are tried only on
+credit/quota, authentication, rate-limit, transport, timeout, or server failures (see §4). The
+client remembers the first model that answers for the rest of the run, so later assessments do
+not keep hitting a model known to be out of credit. Malformed/missing/invalid answers never
+trigger fallback. The assessment and usage log record the model that actually answered.
 
 **The base URL must be `https://…` or loopback.** Aftman refuses to start with a cleartext
 non-loopback base URL, because the very next request would put `Authorization: Bearer
@@ -151,7 +160,8 @@ attributable to a real model version later.
 | `429` | `ModelError::RateLimited { retry_after }` | yes, honoring the header |
 | `500, 502, 503, 504` | `ModelError::Server` | yes |
 | `400` / `422` | `ModelError::BadRequest(body.message)` | no |
-| `401` / `403` | `ModelError::Auth` | no |
+| `401` / `403` | `ModelError::Auth` | no; next ordered model may be tried |
+| `402` | `ModelError::CreditExhausted(message)` | no; next ordered model may be tried |
 | `404` | `ModelError::Endpoint` | no |
 | Body does not parse | `ModelError::Malformed(body_excerpt)` | no |
 | Missing/invalid answer | `ModelError::MissingAnswer` / `InvalidAnswer` | no |
@@ -172,6 +182,15 @@ Retry policy (mirrors upstream defaults, tightened):
 Error body message extraction follows the provider's shapes in order: `error` (string or
 `{message}`), `message`, `detail` (string, `{message}`, or a validation list rendered as
 `field.path: msg; …`). Truncate the stored body to 200 bytes.
+
+**Ordered-model fallback.** With `AFTMAN_JEV_MODELS` set, a failed primary model is followed by
+the next listed model for the same request on `CreditExhausted`, `Auth`, `RateLimited`, `Server`,
+`Timeout`, or `Transport`. The active index only moves forward for the lifetime of the client
+(one run); each model gets the same bounded retry policy, and a request that finds every remaining
+model unavailable returns the last error to the runtime. `Malformed`, `MissingAnswer`,
+`InvalidAnswer`, `BadRequest`, `Endpoint`, and `BudgetExceeded` are contract/local failures and
+are never masked by switching models. Each attempt is recorded in the usage log with its requested
+model; the reported model from the successful response is kept on the assessment.
 
 **On any model error the runtime does not guess.** It records the failure and applies
 `PolicyInput` with an empty assessment, which by construction can only produce a conservative

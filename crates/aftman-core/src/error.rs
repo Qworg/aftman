@@ -50,6 +50,11 @@ pub enum ModelError {
     #[error("provider error {status}: {message}")]
     Server { status: u16, message: String },
 
+    /// The provider says the account has no credit/quota left (`402 Payment Required`).
+    /// Not retryable on the same model; eligible for an ordered fallback model.
+    #[error("credit or quota exhausted: {0}")]
+    CreditExhausted(String),
+
     /// A 4xx that is the caller's fault (bad request, validation).
     #[error("bad request: {0}")]
     BadRequest(String),
@@ -103,6 +108,7 @@ impl ModelError {
             Self::Timeout(_) => "timeout",
             Self::RateLimited { .. } => "rate_limited",
             Self::Server { .. } => "server",
+            Self::CreditExhausted(_) => "credit_exhausted",
             Self::BadRequest(_) => "bad_request",
             Self::Auth => "auth",
             Self::Endpoint => "endpoint",

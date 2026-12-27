@@ -223,6 +223,9 @@ pub async fn doctor(
         .map_err(|e| CliError::usage(format!("resolving provider settings: {e}")))?;
     outln!("  base url    {}", view.base_url)?;
     outln!("  model       {}", view.model)?;
+    if !settings.fallback_models.is_empty() {
+        outln!("  fallbacks   {}", settings.fallback_models.join(", "))?;
+    }
     outln!("  timeout     {:?}", settings.timeout)?;
     outln!("  retries     {}", settings.retry.max_retries)?;
     outln!(

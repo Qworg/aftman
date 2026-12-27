@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -54,6 +55,9 @@ pub struct SystemOneClient {
     /// Drives retry jitter. A parameter rather than a clock read, so a test's retry
     /// schedule is reproducible.
     seed: u64,
+    /// Index into the ordered `model_chain()`: the model that last answered, or the
+    /// fallback currently in use after an earlier model's credit/auth/transport failure.
+    active_model: AtomicUsize,
 }
 
 impl std::fmt::Debug for SystemOneClient {
@@ -63,6 +67,7 @@ impl std::fmt::Debug for SystemOneClient {
             // the base URL, which `redact_url` strips.
             .field("base_url", &crate::redact_url(&self.settings.base_url))
             .field("model", &self.settings.model)
+            .field("fallback_models", &self.settings.fallback_models)
             .field("configured", &self.settings.is_configured())
             .finish()
     }
@@ -77,6 +82,7 @@ impl SystemOneClient {
             usage: None,
             clock,
             seed: 0,
+            active_model: AtomicUsize::new(0),
         }
     }
 
@@ -95,6 +101,20 @@ impl SystemOneClient {
     #[must_use]
     pub fn settings(&self) -> &JevSettings {
         &self.settings
+    }
+
+    /// The model currently selected (the primary, or the fallback that last answered).
+    #[must_use]
+    pub fn active_model(&self) -> String {
+        let chain = self.settings.model_chain();
+        let index = self
+            .active_model
+            .load(Ordering::SeqCst)
+            .min(chain.len().saturating_sub(1));
+        chain
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| self.settings.model.clone())
     }
 
     fn api_key(&self) -> Result<&str, ModelError> {
@@ -253,6 +273,7 @@ impl SystemOneClient {
         let mut in_flight = InFlight {
             client: self,
             context,
+            requested_model: settings.model.clone(),
             fitted: &fitted,
             started,
             armed: true,
@@ -266,6 +287,7 @@ impl SystemOneClient {
                 self.record(
                     context,
                     Usage::default(),
+                    &settings.model,
                     "unavailable",
                     attempts_of(&error, settings.retry.max_retries),
                     started.elapsed(),
@@ -290,6 +312,7 @@ impl SystemOneClient {
                     context,
                     Usage::default(),
                     &settings.model,
+                    &settings.model,
                     attempts,
                     latency,
                     None,
@@ -313,6 +336,7 @@ impl SystemOneClient {
         self.record(
             context,
             usage,
+            &settings.model,
             &reported_model,
             attempts,
             latency,
@@ -335,6 +359,7 @@ impl SystemOneClient {
         &self,
         context: &AskContext,
         usage: Usage,
+        requested_model: &str,
         reported_model: &str,
         attempts: u32,
         latency: Duration,
@@ -348,7 +373,7 @@ impl SystemOneClient {
         let mut entry = UsageEntry::new(
             self.clock.now(),
             context.purpose,
-            &self.settings.model,
+            requested_model,
             reported_model,
             usage,
         )
@@ -371,7 +396,7 @@ impl SystemOneClient {
     /// Deliberately uses no retries and a short timeout: a connectivity check that
     /// hangs is worse than one that fails.
     pub async fn probe(&self) -> Result<ProbeResult, ModelError> {
-        let mut settings = self.settings.clone();
+        let mut settings = self.settings.with_model(&self.active_model());
         settings.retry = RetryPolicy::none();
         settings.timeout = settings.timeout.min(Duration::from_secs(15));
 
@@ -448,6 +473,7 @@ impl SystemOneClient {
 struct InFlight<'a> {
     client: &'a SystemOneClient,
     context: &'a AskContext,
+    requested_model: String,
     fitted: &'a crate::budget::BudgetFit,
     started: Instant,
     armed: bool,
@@ -459,6 +485,7 @@ impl Drop for InFlight<'_> {
             self.client.record(
                 self.context,
                 Usage::default(),
+                &self.requested_model,
                 "unavailable",
                 1,
                 self.started.elapsed(),
@@ -472,6 +499,24 @@ impl Drop for InFlight<'_> {
 
 /// The usage line's `error` for a request dropped in flight.
 pub const ABANDONED: &str = "abandoned";
+
+/// Whether a failed model call should move to the next ordered model.
+///
+/// Contract/answer problems (`Malformed`, `MissingAnswer`, `InvalidAnswer`,
+/// `BadRequest`) and local budget refusals do not fall back: another model would read the
+/// same broken request or answer the same wrong shape, and silently switching would hide
+/// a client/provider contract drift.
+fn fallback_eligible(error: &ModelError) -> bool {
+    matches!(
+        error,
+        ModelError::Auth
+            | ModelError::CreditExhausted(_)
+            | ModelError::RateLimited { .. }
+            | ModelError::Server { .. }
+            | ModelError::Timeout(_)
+            | ModelError::Transport(_)
+    )
+}
 
 /// How many attempts a failed call consumed, as far as we can tell.
 fn attempts_of(error: &ModelError, max_retries: u32) -> u32 {
@@ -495,8 +540,41 @@ impl DecisionModel for SystemOneClient {
         if !self.settings.is_configured() {
             return Err(ModelError::Auth);
         }
-        self.request(&self.settings, context, state, questions, budget)
-            .await
+        let chain = self.settings.model_chain();
+        let start = self
+            .active_model
+            .load(Ordering::SeqCst)
+            .min(chain.len().saturating_sub(1));
+        let mut last = None;
+        for (index, model) in chain.iter().enumerate().skip(start) {
+            let attempt_settings = self.settings.with_model(model);
+            match self
+                .request(&attempt_settings, context, state, questions, budget)
+                .await
+            {
+                Ok(answers) => {
+                    let _ = self.active_model.fetch_max(index, Ordering::SeqCst);
+                    return Ok(answers);
+                }
+                Err(error) => {
+                    let has_next = index + 1 < chain.len();
+                    if has_next && fallback_eligible(&error) {
+                        let _ = self.active_model.fetch_max(index + 1, Ordering::SeqCst);
+                        tracing::warn!(
+                            from = %model,
+                            to = %chain[index + 1],
+                            error = %error,
+                            code = error.code(),
+                            "decision model unavailable; falling back"
+                        );
+                        last = Some(error);
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Err(last.unwrap_or(ModelError::Auth))
     }
 
     async fn models(&self) -> Result<Vec<ModelInfo>, ModelError> {
@@ -525,6 +603,7 @@ mod tests {
             api_key: Some("test-key-do-not-use".to_owned()),
             base_url: "https://api.example.test".to_owned(),
             model: "jev-latest".to_owned(),
+            fallback_models: Vec::new(),
             timeout: Duration::from_secs(5),
             retry: RetryPolicy {
                 jitter: false,
@@ -885,6 +964,161 @@ mod tests {
             .expect_err("must refuse");
         assert!(matches!(error, ModelError::BudgetExceeded(_)), "{error:?}");
         assert_eq!(transport.call_count(), 0, "nothing was sent");
+        Ok(())
+    }
+
+    fn multi_model_settings() -> JevSettings {
+        JevSettings {
+            model: "jev-primary".to_owned(),
+            fallback_models: vec!["jev-backup".to_owned(), "jev-third".to_owned()],
+            ..settings()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn out_of_credits_falls_back_to_the_next_model_and_remembers_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let transport = Arc::new(FixtureTransport::new(vec![
+            FixtureResponse::Reply(HttpResponse::json(
+                402,
+                json!({"message": "out of credits"}),
+            )),
+            FixtureResponse::Reply(HttpResponse::json(200, ok_body(0.91))),
+            FixtureResponse::Reply(HttpResponse::json(200, ok_body(0.72))),
+        ]));
+        let client = SystemOneClient::new(
+            multi_model_settings(),
+            Arc::clone(&transport) as Arc<dyn Transport>,
+            Arc::new(FixedClock::epoch()),
+        )
+        .with_seed(1);
+        let answers = client
+            .ask(&context(), &state(), &questions(), &Budget::default())
+            .await?;
+        assert_eq!(answers.model, "jev-2026-01");
+        assert_eq!(client.active_model(), "jev-backup");
+        let sent = transport.requests();
+        assert_eq!(sent.len(), 2, "402 is not retried on the same model");
+        assert_eq!(
+            transport.body(0).map(|b| b["model"].clone()),
+            Some(json!("jev-primary"))
+        );
+        assert_eq!(
+            transport.body(1).map(|b| b["model"].clone()),
+            Some(json!("jev-backup"))
+        );
+
+        // The working fallback is remembered for the client's later calls.
+        client
+            .ask(&context(), &state(), &questions(), &Budget::default())
+            .await?;
+        let sent = transport.requests();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(
+            transport.body(2).map(|b| b["model"].clone()),
+            Some(json!("jev-backup"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auth_failure_falls_back_but_malformed_or_missing_answers_do_not()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Auth/credit/availability failures move down the ordered list.
+        let transport = Arc::new(FixtureTransport::new(vec![
+            FixtureResponse::Reply(HttpResponse::json(401, json!({"error": "bad key"}))),
+            FixtureResponse::Reply(HttpResponse::json(200, ok_body(0.8))),
+        ]));
+        let client = SystemOneClient::new(
+            multi_model_settings(),
+            Arc::clone(&transport) as Arc<dyn Transport>,
+            Arc::new(FixedClock::epoch()),
+        )
+        .with_seed(1);
+        client
+            .ask(&context(), &state(), &questions(), &Budget::default())
+            .await?;
+        assert_eq!(transport.call_count(), 2);
+
+        // Malformed answers are contract bugs, not model availability: no fallback.
+        let transport = Arc::new(FixtureTransport::new(vec![
+            FixtureResponse::Reply(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: b"not json".to_vec(),
+            }),
+            FixtureResponse::Reply(HttpResponse::json(200, ok_body(0.8))),
+        ]));
+        let client = SystemOneClient::new(
+            multi_model_settings(),
+            Arc::clone(&transport) as Arc<dyn Transport>,
+            Arc::new(FixedClock::epoch()),
+        )
+        .with_seed(1);
+        let error = client
+            .ask(&context(), &state(), &questions(), &Budget::default())
+            .await
+            .expect_err("malformed must not fall back");
+        assert!(matches!(error, ModelError::Malformed(_)), "{error:?}");
+        assert_eq!(transport.call_count(), 1);
+
+        // A missing requested answer is likewise fatal, not a fallback trigger.
+        let transport = Arc::new(FixtureTransport::new(vec![
+            FixtureResponse::Reply(HttpResponse::json(
+                200,
+                json!({
+                    "model": "m",
+                    "usage": { "input_tokens": 1, "output_tokens": 1 },
+                    "answers": {}
+                }),
+            )),
+            FixtureResponse::Reply(HttpResponse::json(200, ok_body(0.8))),
+        ]));
+        let client = SystemOneClient::new(
+            multi_model_settings(),
+            Arc::clone(&transport) as Arc<dyn Transport>,
+            Arc::new(FixedClock::epoch()),
+        )
+        .with_seed(1);
+        let error = client
+            .ask(&context(), &state(), &questions(), &Budget::default())
+            .await
+            .expect_err("missing answer must not fall back");
+        assert!(matches!(error, ModelError::MissingAnswer(_)), "{error:?}");
+        assert_eq!(transport.call_count(), 1);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn all_fallback_models_failing_returns_the_last_error_and_records_each_attempt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let recorder = Arc::new(UsageRecorder::in_state_dir(dir.path()));
+        let transport = Arc::new(FixtureTransport::always(HttpResponse::json(
+            402,
+            json!({"message": "out of credits"}),
+        )));
+        let client = SystemOneClient::new(
+            multi_model_settings(),
+            Arc::clone(&transport) as Arc<dyn Transport>,
+            Arc::new(FixedClock::epoch()),
+        )
+        .with_seed(1)
+        .with_usage(Arc::clone(&recorder));
+        let error = client
+            .ask(&context(), &state(), &questions(), &Budget::default())
+            .await
+            .expect_err("all models out of credit");
+        assert!(matches!(error, ModelError::CreditExhausted(_)), "{error:?}");
+        assert_eq!(transport.call_count(), 3, "one attempt per ordered model");
+        let entries = recorder.read()?;
+        let requested: Vec<&str> = entries.iter().map(|e| e.requested_model.as_str()).collect();
+        assert_eq!(requested, vec!["jev-primary", "jev-backup", "jev-third"]);
+        assert!(
+            entries
+                .iter()
+                .all(|e| e.error.as_deref() == Some("credit_exhausted"))
+        );
         Ok(())
     }
 

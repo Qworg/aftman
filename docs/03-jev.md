@@ -20,9 +20,34 @@ GET  {base_url}/v1/models          # listing only; not an auth probe on all prov
 | API key | `TYPESAFE_API_KEY` | — (required) |
 | Base URL | `TYPESAFE_BASE_URL` | `https://api.typesafe.ai` |
 | Model | `TYPESAFE_DEFAULT_MODEL` / `AFTMAN_JEV_MODEL` | `jev-latest` |
-| Ordered model list | `AFTMAN_JEV_MODELS` (comma-separated, overrides the single model when set) | — |
+| Ordered model list | `AFTMAN_JEV_MODELS` (comma-separated, overrides the single model when set), or `[jev].candidates` across `[jev.systems]` in `config.toml` | — |
 
-Provider selection is by base URL only. That is the whole of "or an equivalent model":
+Provider systems are configured by base URL and credential; each `[jev.systems.<name>]`
+in `config.toml` names a system's `base_url` and the **environment variable name** holding its key
+(`api_key_env`, resolved from the environment or `~/.config/aftman/.env`). A user chooses an ordered
+shortlist of supported models across those systems in `[jev].candidates`:
+
+```toml
+[jev]
+candidates = ["typesafe/jev-latest", "openrouter/jev-latest"]
+
+[jev.systems.typesafe]
+base_url = "https://api.typesafe.ai"
+api_key_env = "TYPESAFE_API_KEY"
+
+[jev.systems.openrouter]
+base_url = "https://openrouter.ai/api"
+api_key_env = "OPENROUTER_API_KEY"
+```
+
+Each candidate is `<system>/<model>`. Up to 16 systems and 16 candidates are accepted; candidate
+order is the fallback order and duplicates are dropped. A system whose credential is missing is
+not callable and is skipped in the call chain, while `aftman doctor --models` still reports it as
+having no credential and queries `GET /v1/models` for every configured system with a credential
+(printing the listing up to 16 models and checking which shortlisted candidates appear). With no
+`[jev]` table, the legacy environment variables below define one implicit `default` system.
+
+Provider selection for a single legacy system is by base URL only. That is the whole of "or an equivalent model":
 
 | Provider | Base URL | Notes |
 | --- | --- | --- |
@@ -183,14 +208,17 @@ Error body message extraction follows the provider's shapes in order: `error` (s
 `{message}`), `message`, `detail` (string, `{message}`, or a validation list rendered as
 `field.path: msg; …`). Truncate the stored body to 200 bytes.
 
-**Ordered-model fallback.** With `AFTMAN_JEV_MODELS` set, a failed primary model is followed by
-the next listed model for the same request on `CreditExhausted`, `Auth`, `RateLimited`, `Server`,
-`Timeout`, or `Transport`. The active index only moves forward for the lifetime of the client
-(one run); each model gets the same bounded retry policy, and a request that finds every remaining
-model unavailable returns the last error to the runtime. `Malformed`, `MissingAnswer`,
-`InvalidAnswer`, `BadRequest`, `Endpoint`, and `BudgetExceeded` are contract/local failures and
-are never masked by switching models. Each attempt is recorded in the usage log with its requested
-model; the reported model from the successful response is kept on the assessment.
+**Ordered-model fallback.** The same ordered fallback works across systems/accounts and models.
+With `[jev].candidates` (or legacy `AFTMAN_JEV_MODELS`), a failed candidate is followed by the
+next listed candidate for the same request on `CreditExhausted` (402), `Auth` (401/403),
+`RateLimited`, `Server`, `Timeout`, or `Transport`. A candidate on a system with no credential is
+skipped. The active index only moves forward for the lifetime of the engine (one run); each
+candidate gets the same bounded retry policy, and a request that finds every remaining candidate
+unavailable returns the last error to the runtime. `Malformed`, `MissingAnswer`, `InvalidAnswer`,
+`BadRequest`, `Endpoint`, and `BudgetExceeded` are contract/local failures and are never masked by
+switching models. Each attempt is recorded in the usage log with its requested model; the reported
+model from the successful response is kept on the assessment. `aftman doctor --models` lists each
+configured system's available models and candidate matches without spending tokens.
 
 **On any model error the runtime does not guess.** It records the failure and applies
 `PolicyInput` with an empty assessment, which by construction can only produce a conservative

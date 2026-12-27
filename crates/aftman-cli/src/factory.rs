@@ -219,8 +219,36 @@ impl FactoryInputs {
     ///
     /// # Errors
     /// Settings that do not resolve.
+    fn config_source(&self) -> Result<Option<String>, aftman_jev::SettingsError> {
+        let Some(path) = &self.config_file else {
+            return Ok(None);
+        };
+        if !path.is_file() {
+            return Ok(None);
+        }
+        std::fs::read_to_string(path).map(Some).map_err(|error| {
+            aftman_jev::SettingsError::JevConfig(format!("reading {}: {error}", path.display()))
+        })
+    }
+
+    /// The resolved generic model pool: systems/accounts, the user's ordered shortlist,
+    /// and the shared timeout/retry/budget.
+    ///
+    /// # Errors
+    /// Settings that do not resolve (bad URL, invalid `[jev]` table or env value).
+    pub fn pool_settings(
+        &self,
+    ) -> Result<aftman_jev::ModelPoolSettings, aftman_jev::SettingsError> {
+        let config = self.config_source()?;
+        aftman_jev::resolve_pool_with(
+            &self.lookup(),
+            self.env_file_map().as_ref(),
+            config.as_deref(),
+        )
+    }
+
     pub fn settings(&self) -> Result<aftman_jev::JevSettings, aftman_jev::SettingsError> {
-        aftman_jev::resolve_with(&self.lookup(), self.env_file_map().as_ref())
+        Ok(self.pool_settings()?.primary_settings())
     }
 
     /// The provider as resolved from these inputs, redacted.
@@ -228,7 +256,7 @@ impl FactoryInputs {
     /// # Errors
     /// Settings that do not resolve (a bad base URL, a non-numeric number).
     pub fn provider_view(&self) -> Result<aftman_jev::SettingsView, aftman_jev::SettingsError> {
-        aftman_jev::describe(&self.lookup(), self.env_file_map().as_ref())
+        Ok(self.pool_settings()?.view())
     }
 }
 
@@ -597,25 +625,30 @@ impl CliFactory {
                 aftman_core::model::Budget::default(),
             ));
         }
-        let file = self.inputs.env_file_map();
-        let settings = aftman_jev::resolve_with(&self.inputs.lookup(), file.as_ref())
+        let pool = self
+            .inputs
+            .pool_settings()
             .map_err(|e| config_error(format!("resolving provider settings: {e}")))?;
-        if !settings.is_configured() {
+        if !pool.is_configured() {
             return Err(ProtocolError::new(
                 ErrorCode::ModelUnavailable,
                 self.model_unavailable_text(),
             ));
         }
-        let view = settings.view(aftman_jev::CredentialSource::Environment);
-        // Taken before the settings move into the client: the runtime needs the same budget
+        let view = pool.view();
+        // Taken before the pool moves into the engine: the runtime needs the same budget
         // the operator configured, not a default.
-        let jev_budget = settings.budget;
+        let jev_budget = pool.budget;
         launch.insert("supervisor".to_owned(), "jev".to_owned());
         launch.insert("model".to_owned(), view.model);
-        if !settings.fallback_models.is_empty() {
+        if pool.candidates.len() > 1 {
             launch.insert(
-                "fallback_models".to_owned(),
-                settings.fallback_models.join(", "),
+                "candidates".to_owned(),
+                pool.candidates
+                    .iter()
+                    .map(aftman_jev::ModelRef::label)
+                    .collect::<Vec<_>>()
+                    .join(", "),
             );
         }
         launch.insert("base_url".to_owned(), view.base_url);
@@ -623,10 +656,12 @@ impl CliFactory {
         let transport = Arc::new(aftman_jev::ReqwestTransport::new());
         let recorder = Arc::new(UsageRecorder::in_state_dir(&self.data_dir));
         Ok((
-            Arc::new(
-                aftman_jev::SystemOneClient::new(settings, transport, Arc::new(SystemClock))
-                    .with_usage(recorder),
-            ),
+            Arc::new(aftman_jev::SystemOneEngine::new(
+                pool,
+                transport,
+                Arc::new(SystemClock),
+                Some(recorder),
+            )),
             jev_budget,
         ))
     }

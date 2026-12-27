@@ -1294,12 +1294,23 @@ Precedence: CLI flag > environment > project config > user config > bundled defa
 # ~/.config/aftman/config.toml
 
 [jev]
-model = "jev-latest"
-base_url = "https://api.typesafe.ai"     # or https://openrouter.ai/api
-timeout_seconds = 10
-max_retries = 2
-max_assessments_per_run = 400
+# Ordered model shortlist across configured systems/accounts. Each entry is
+# "<system>/<model>"; the first is primary, later entries are fallbacks on credit/quota,
+# auth, rate-limit, transport, timeout, or server failures. With no [jev] table, the
+# legacy single-system environment settings (TYPESAFE_API_KEY/BASE_URL/DEFAULT_MODEL and
+# AFTMAN_JEV_MODELS) are used as the "default" system.
+candidates = ["typesafe/jev-latest", "openrouter/jev-latest"]
 
+[jev.systems.typesafe]
+base_url = "https://api.typesafe.ai"     # HTTPS or loopback only; no /v1 suffix
+api_key_env = "TYPESAFE_API_KEY"         # variable in env or ~/.config/aftman/.env
+
+[jev.systems.openrouter]
+base_url = "https://openrouter.ai/api"
+api_key_env = "OPENROUTER_API_KEY"
+
+# Still design/refused until built: AFTMAN_JEV_* timeout/retry/budget env vars work, but
+# the [jev.budget] table below is not read.
 [jev.budget]
 pair_bytes = 20000          # one evidence-value pair
 request_bytes = 120000      # the whole state object
@@ -1381,10 +1392,12 @@ upstream names for compatibility: `TYPESAFE_API_KEY`, `TYPESAFE_BASE_URL`.
 
 Config is parsed with `deny_unknown_fields` so a typo is an error, not a silent default.
 
-**Status (M8): three tables of the file above are read; the rest is design.** `config.toml`
-(`$XDG_CONFIG_HOME/aftman/config.toml`, else `~/.config/aftman/config.toml`) is read by three
-loaders, each with `deny_unknown_fields` on its own table. The web surface reads `[web]` at
-`aftman serve`. The run factory reads `[workers]` at every run start (`factory::load_workers_from`),
+**Status (M8 + #47): four tables of the file above are read; the rest is design.** `config.toml`
+(`$XDG_CONFIG_HOME/aftman/config.toml`, else `~/.config/aftman/config.toml`) is read by loaders,
+each with `deny_unknown_fields` on its own table. `aftman-jev` reads `[jev]` (`candidates` and
+`[jev.systems.<name>]` with `base_url` + `api_key_env`) through `resolve_pool_with`, and the
+other loaders accept that table unread. The web surface reads `[web]` at `aftman serve`. The run
+factory reads `[workers]` at every run start (`factory::load_workers_from`),
 of which `resume_on_retry` and `[workers.claude.allowed_tools]` are built: the other keys
 sketched above (`default`, `terminate_grace_ms`) and in doc 04 §8 are refused as unknown until
 they are. The allowlist table is validated when read (absolute repository keys, at most 32
@@ -1399,9 +1412,11 @@ before: CLI flags and their environment variables (`AFTMAN_DATA_DIR`, `AFTMAN_SO
 credentials `TYPESAFE_*`), the bundled responsibility definitions and evidence plan (TOML, parsed
 with `deny_unknown_fields`), and compiled defaults for the remaining sections: `[obs]` is
 `ObsCaps::default()`, `[runtime]` is `RunConfig::default()`, `[jev.budget]` is the budget module's
-constants. `[jev]`, `[jev.budget]`, `[obs]`, `[runtime]` and `[herdr]`, and every `[workers]` key
+constants. `[jev.budget]`, `[obs]`, `[runtime]` and `[herdr]`, and every `[workers]` key
 but `resume_on_retry` and `[workers.claude.allowed_tools]`, are **designed but not yet read**,
-and are refused if present rather than silently ignored. `aftman doctor` prints
+and are refused if present rather than silently ignored. `[jev].candidates` and
+`[jev.systems]` are read by `aftman-jev`; unknown keys inside `[jev]` are refused, and every
+candidate must name a configured system. `aftman doctor` prints
 `[workers] resume_on_retry` under `retries` and validates the allowlist with the rest of `[workers]`. A
 `config.toml` that is not TOML at all is one error about the file, with its line
 (`FactoryError::Syntax`), from whichever run-factory reader meets it first, never an error in a

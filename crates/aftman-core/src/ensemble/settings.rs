@@ -183,6 +183,10 @@ struct ConfigFile {
     #[serde(default)]
     #[allow(dead_code)]
     workers: Option<toml::Value>,
+    /// `[jev]` belongs to `aftman-jev`, which reads and validates it; accepted unread here.
+    #[serde(default)]
+    #[allow(dead_code)]
+    jev: Option<toml::Value>,
 }
 
 /// Why the `[ensemble]` table could not be used.

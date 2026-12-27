@@ -528,6 +528,10 @@ struct RawFile {
     #[serde(default)]
     #[allow(dead_code)]
     workers: Option<toml::Value>,
+    /// The `[jev]` table belongs to the provider configuration; accepted here unread.
+    #[serde(default)]
+    #[allow(dead_code)]
+    jev: Option<toml::Value>,
 }
 
 impl RawFile {

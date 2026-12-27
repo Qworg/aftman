@@ -120,6 +120,10 @@ pub enum Command {
         /// printed. Costs the agent's tokens, and takes as long as the CLI does.
         #[arg(long)]
         probe_workers: bool,
+        /// Query each configured provider system's model listing (`GET /v1/models`) and
+        /// check the configured candidate shortlist against it. Costs no tokens.
+        #[arg(long)]
+        models: bool,
         /// A repository to check: aftman observes a git working tree, and will not finish
         /// a run it cannot observe.
         #[arg(long, value_name = "PATH")]

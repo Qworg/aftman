@@ -506,7 +506,7 @@ pub const ABANDONED: &str = "abandoned";
 /// `BadRequest`) and local budget refusals do not fall back: another model would read the
 /// same broken request or answer the same wrong shape, and silently switching would hide
 /// a client/provider contract drift.
-fn fallback_eligible(error: &ModelError) -> bool {
+pub(crate) fn fallback_eligible(error: &ModelError) -> bool {
     matches!(
         error,
         ModelError::Auth

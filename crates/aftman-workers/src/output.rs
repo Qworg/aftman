@@ -663,6 +663,19 @@ impl StreamDecoder {
                     // reported earlier (and retried past) is no longer the terminal one. The
                     // log keeps its line.
                     self.activity.terminal_error = None;
+                    if let Some(raw) = event.get("structured_output") {
+                        match aftman_core::activity::EvidenceResult::parse(raw) {
+                            Some(result) => {
+                                emit(&format!("verdict: {}", result.summary()));
+                                self.activity.evidence_result = Some(result);
+                            }
+                            None => {
+                                // Never fabricate a verdict from a malformed answer; the
+                                // verifier's prose still stands as its report.
+                                emit("✗ claude returned a malformed verifier verdict");
+                            }
+                        }
+                    }
                     if let Some(result) = result
                         && self.activity.assistant_text.trim().is_empty()
                     {
@@ -1373,6 +1386,53 @@ mod tests {
             decoder.push(text, &mut |_| {});
             assert_eq!(decoder.session_end(), None, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn a_claude_structured_verdict_becomes_an_evidence_result() {
+        // No live `--json-schema` recording exists yet; this derives the result event from
+        // the recorded claude/print.jsonl and adds the documented `structured_output`.
+        let mut lines: Vec<serde_json::Value> = CLAUDE
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("recorded JSON"))
+            .collect();
+        let last = lines.last_mut().expect("a result event");
+        assert_eq!(last["type"], "result");
+        last["structured_output"] = serde_json::json!({
+            "verdict": "pass",
+            "evidence": ["python3 -m unittest -v: 4 passed", "HELLO.txt contains hello"],
+            "unevaluated": [],
+            "confidence": 0.91
+        });
+        let stream = lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (log, activity) = decode_all(WorkerKind::Claude, &stream);
+        let result = activity
+            .evidence_result
+            .as_ref()
+            .expect("structured verdict");
+        assert_eq!(result.verdict.as_str(), "pass");
+        assert_eq!(result.evidence.len(), 2);
+        assert!(result.unevaluated.is_empty());
+        assert!((result.confidence - 0.91).abs() < 1e-6);
+        assert!(
+            log.iter().any(|l| l.starts_with("verdict: pass verdict")),
+            "{log:?}"
+        );
+    }
+
+    #[test]
+    fn a_malformed_claude_verdict_is_not_recorded() {
+        let stream = "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"structured_output\":{\"verdict\":\"maybe\",\"evidence\":[],\"unevaluated\":[],\"confidence\":0.5}}\n";
+        let (log, activity) = decode_all(WorkerKind::Claude, stream);
+        assert!(activity.evidence_result.is_none());
+        assert!(
+            log.iter().any(|l| l.contains("malformed verifier verdict")),
+            "{log:?}"
+        );
     }
 
     // ---- agy ---------------------------------------------------------------

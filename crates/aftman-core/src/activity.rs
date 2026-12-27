@@ -148,6 +148,129 @@ pub fn bound_line(text: &str, cap_chars: usize) -> Option<String> {
     Some(capped)
 }
 
+/// The longest single evidence or unevaluated item kept from a verifier's structured verdict.
+pub const VERIFIER_EVIDENCE_ITEM_CHARS: usize = 500;
+
+/// The most evidence or unevaluated items kept from a verifier's structured verdict.
+pub const VERIFIER_EVIDENCE_MAX_ITEMS: usize = 16;
+
+/// The JSON schema aftman sends with `--json-schema` to a verifier that supports structured
+/// output (`docs/04-workers.md` §6). Kept here beside [`EvidenceResult`] so the schema and the
+/// type cannot drift apart silently.
+pub const VERIFIER_JSON_SCHEMA: &str = r#"{"type":"object","properties":{"verdict":{"type":"string","enum":["pass","fail"]},"evidence":{"type":"array","maxItems":16,"items":{"type":"string","maxLength":500}},"unevaluated":{"type":"array","maxItems":16,"items":{"type":"string","maxLength":500}},"confidence":{"type":"number","minimum":0,"maximum":1}},"required":["verdict","evidence","unevaluated","confidence"],"additionalProperties":false}"#;
+
+/// A verifier's structured verdict: `pass` or `fail`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifierVerdict {
+    Pass,
+    Fail,
+}
+
+impl VerifierVerdict {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+        }
+    }
+}
+
+/// The structured answer a verifier returns when constrained by [`VERIFIER_JSON_SCHEMA`].
+///
+/// This is **evidence**, never a probability fed to Jev: it reaches the model in
+/// `worker_activity` and is scored by the `Finish` conjuncts like any other report
+/// (`docs/04-workers.md` §6). Its fields are untrusted backend output, so parsing and every
+/// projection bound and sanitise them again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvidenceResult {
+    pub verdict: VerifierVerdict,
+    pub evidence: Vec<String>,
+    pub unevaluated: Vec<String>,
+    pub confidence: f32,
+}
+
+impl EvidenceResult {
+    /// Parse a backend's structured output, rejecting a shape the schema did not ask for.
+    ///
+    /// Unknown fields are ignored (additive), but the four requested fields must have the
+    /// asked-for types and values: a verdict other than `pass`/`fail`, a confidence outside
+    /// `0..=1` (or NaN/infinity), or a non-array/non-string item is refused rather than
+    /// guessed at. Items are flattened to one bounded line and the list is capped.
+    #[must_use]
+    pub fn parse(value: &serde_json::Value) -> Option<Self> {
+        let object = value.as_object()?;
+        let verdict = match object.get("verdict")?.as_str()? {
+            "pass" => VerifierVerdict::Pass,
+            "fail" => VerifierVerdict::Fail,
+            _ => return None,
+        };
+        let evidence = bounded_items(object.get("evidence")?)?;
+        let unevaluated = bounded_items(object.get("unevaluated")?)?;
+        let confidence = object.get("confidence")?.as_f64()?;
+        if !confidence.is_finite() || !(0.0..=1.0).contains(&confidence) {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let confidence = confidence as f32;
+        Some(Self {
+            verdict,
+            evidence,
+            unevaluated,
+            confidence,
+        })
+    }
+
+    /// One line for a log: the verdict, confidence and list sizes only.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        format!(
+            "{} verdict (confidence {:.2}; {} evidence, {} unevaluated)",
+            self.verdict.as_str(),
+            self.confidence,
+            self.evidence.len(),
+            self.unevaluated.len()
+        )
+    }
+
+    /// A bounded copy for a record or projection: the schema asks for bounded fields, but
+    /// recorded data and snapshots are not trusted to obey it.
+    #[must_use]
+    pub fn bounded(&self) -> Self {
+        Self {
+            verdict: self.verdict,
+            evidence: bound_items(&self.evidence),
+            unevaluated: bound_items(&self.unevaluated),
+            confidence: if self.confidence.is_finite() {
+                self.confidence.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+        }
+    }
+}
+
+fn bounded_items(value: &serde_json::Value) -> Option<Vec<String>> {
+    let items = value.as_array()?;
+    let mut out = Vec::new();
+    for item in items.iter().take(VERIFIER_EVIDENCE_MAX_ITEMS) {
+        let text = item.as_str()?;
+        if let Some(line) = bound_line(text, VERIFIER_EVIDENCE_ITEM_CHARS) {
+            out.push(line);
+        }
+    }
+    Some(out)
+}
+
+fn bound_items(items: &[String]) -> Vec<String> {
+    items
+        .iter()
+        .take(VERIFIER_EVIDENCE_MAX_ITEMS)
+        .filter_map(|item| bound_line(item, VERIFIER_EVIDENCE_ITEM_CHARS))
+        .collect()
+}
+
 /// The summary of one agent stream.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StreamActivity {
@@ -186,6 +309,11 @@ pub struct StreamActivity {
     /// existed decodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend_session_id: Option<String>,
+    /// The structured verdict a verifier returned under `--json-schema`, when the backend
+    /// supplied one and it matched [`EvidenceResult`]. Evidence for the model, never a
+    /// probability fed to Jev; defaulted so older records decode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_result: Option<EvidenceResult>,
     /// Lines that did not parse. A stream that is *mostly* unparsed means the backend's
     /// format moved, which is worth surfacing rather than silently showing raw JSON.
     pub unparsed_lines: usize,
@@ -279,6 +407,7 @@ impl StreamActivity {
     pub fn produced_nothing(&self) -> bool {
         self.assistant_text.trim().is_empty()
             && self.tool_calls() == 0
+            && self.evidence_result.is_none()
             && self
                 .usage
                 .and_then(|usage| usage.total_tokens())
@@ -593,5 +722,55 @@ mod tests {
         assert_eq!(activity.tool_calls(), 2);
         assert_eq!(activity.failed_tools(), 1);
         assert!(!activity.calls_truncated());
+    }
+
+    #[test]
+    fn evidence_result_parses_the_documented_schema_and_refuses_other_shapes() {
+        use super::{EvidenceResult, VerifierVerdict};
+        let good = serde_json::json!({
+            "verdict": "pass",
+            "evidence": ["python3 -m unittest: 4 passed", "  extra\n  spaces  "],
+            "unevaluated": [],
+            "confidence": 0.92,
+            "not_asked_for": "ignored"
+        });
+        let result = EvidenceResult::parse(&good).expect("valid result");
+        assert_eq!(result.verdict, VerifierVerdict::Pass);
+        assert_eq!(
+            result.evidence,
+            ["python3 -m unittest: 4 passed", "extra spaces"]
+        );
+        assert!(result.unevaluated.is_empty());
+        assert!((result.confidence - 0.92).abs() < 1e-6);
+        assert!(result.summary().contains("pass verdict"));
+        // Fail parses too.
+        let fail = serde_json::json!({"verdict":"fail","evidence":["x"],"unevaluated":["y"],"confidence":0});
+        assert_eq!(
+            EvidenceResult::parse(&fail).map(|r| r.verdict),
+            Some(VerifierVerdict::Fail)
+        );
+        for bad in [
+            serde_json::json!({"verdict":"maybe","evidence":[],"unevaluated":[],"confidence":0.5}),
+            serde_json::json!({"verdict":"pass","evidence":[],"unevaluated":[],"confidence":1.5}),
+            serde_json::json!({"verdict":"pass","evidence":[1],"unevaluated":[],"confidence":0.5}),
+            serde_json::json!({"verdict":"pass","evidence":[],"unevaluated":[],"confidence":"high"}),
+            serde_json::json!({"verdict":"pass","evidence":[],"confidence":0.5}),
+            serde_json::json!([]),
+        ] {
+            assert!(EvidenceResult::parse(&bad).is_none(), "{bad}");
+        }
+        // Lists and items are bounded on the way in and again on projection.
+        let long = "z".repeat(super::VERIFIER_EVIDENCE_ITEM_CHARS * 2);
+        let many: Vec<&str> = (0..40).map(|_| long.as_str()).collect();
+        let oversized = serde_json::json!({
+            "verdict":"fail",
+            "evidence": many,
+            "unevaluated": many,
+            "confidence": 0.7
+        });
+        let result = EvidenceResult::parse(&oversized).expect("bounded, not refused");
+        assert_eq!(result.evidence.len(), super::VERIFIER_EVIDENCE_MAX_ITEMS);
+        assert!(result.evidence[0].chars().count() <= super::VERIFIER_EVIDENCE_ITEM_CHARS);
+        assert!(result.unevaluated[0].ends_with('…'));
     }
 }

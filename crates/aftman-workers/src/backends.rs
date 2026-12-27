@@ -473,6 +473,10 @@ pub fn claude(
     // Only valid with `-p`, which every claude worker runs.
     if turn.verifier {
         args.push("--no-session-persistence".to_owned());
+        // The verifier reports a structured verdict; claude returns it as `structured_output`
+        // on the final result event (`docs/04-workers.md` §6).
+        args.push("--json-schema".to_owned());
+        args.push(aftman_core::activity::VERIFIER_JSON_SCHEMA.to_owned());
     }
     match options.permissions {
         // Edits are the point; anything else that would prompt is denied rather than
@@ -1204,6 +1208,7 @@ mod tests {
             "-p",
             "--permission-mode",
             "--allowedTools",
+            "--json-schema",
             "--model",
             "--resume",
             "--no-session-persistence",
@@ -1249,6 +1254,31 @@ mod tests {
     }
 
     // ---- claude ------------------------------------------------------------
+
+    #[test]
+    fn a_claude_verifier_is_given_the_verdict_schema_and_a_coder_is_not() -> Result<(), SpecError> {
+        let coding = claude("do it", &opts(), &Turn::default())?;
+        assert!(!coding.args.iter().any(|a| a == "--json-schema"));
+        let verifier = Turn {
+            verifier: true,
+            ..Turn::default()
+        };
+        let spec = claude("verify it", &opts(), &verifier)?;
+        let at = spec
+            .args
+            .iter()
+            .position(|a| a == "--json-schema")
+            .ok_or(SpecError::EmptyTemplate)?;
+        assert_eq!(
+            spec.args.get(at + 1).map(String::as_str),
+            Some(aftman_core::activity::VERIFIER_JSON_SCHEMA)
+        );
+        let schema: serde_json::Value =
+            serde_json::from_str(aftman_core::activity::VERIFIER_JSON_SCHEMA)
+                .map_err(|_| SpecError::EmptyTemplate)?;
+        assert_eq!(schema["required"][0], "verdict");
+        Ok(())
+    }
 
     #[test]
     fn claude_passes_the_sandboxed_allowlist_as_allowed_tools() -> Result<(), SpecError> {

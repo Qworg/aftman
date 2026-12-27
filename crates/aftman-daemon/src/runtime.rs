@@ -1087,9 +1087,15 @@ impl FactoryRuntime {
             )
             .await?;
 
-            let asked = self
-                .ask_assessment(state, ls, run_id, &assessed_states, &questions)
-                .await?;
+            // A verifier that modified the repository puts the run to a person at once
+            // (policy's VerifierModifiedRepository invariant), and that invariant needs no
+            // model answer. Asking anyway spent an assessment per cycle before escalating.
+            let asked = if state.counters.verifier_modified_repo {
+                CycleAnswers::none("no model call: verifier modified repository")
+            } else {
+                self.ask_assessment(state, ls, run_id, &assessed_states, &questions)
+                    .await?
+            };
             state.counters.assessments = ls.assessments;
             let (checks, answers, model_name, usage) = match asked.answers {
                 Some(answers) => {
@@ -2594,9 +2600,10 @@ impl FactoryRuntime {
             }
             Some(VerifierTree::Unknown(reason)) => {
                 // gix's error text and the paths in it are worker-influenced: bounded, and no
-                // control characters at all (AGENTS.md hard rule 5). `strip_control` keeps
-                // newlines and tabs, which would let a path forge a line of its own.
-                let flat: String = aftman_core::ansi::strip_control(&reason)
+                // control characters or invisible bidi/format characters at all (AGENTS.md
+                // hard rule 5: this reason is also read by the web surface, which has no
+                // terminal sanitizer of its own).
+                let flat: String = aftman_core::ansi::strip_terminal_noise(&reason)
                     .chars()
                     .map(|c| if c.is_control() { ' ' } else { c })
                     .collect();

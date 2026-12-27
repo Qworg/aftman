@@ -40,6 +40,41 @@
 //! - A carriage return becomes a newline: a progress bar that redraws with `\r` should
 //!   read as successive lines rather than as one overwritten line.
 
+/// Remove invisible Unicode format characters (bidi overrides and isolates, zero-width
+/// marks, BOM, tag-block smuggling) *and* terminal control sequences, flattening to text
+/// that cannot reorder or hide what a reader sees. Unlike [`strip_control`], this is for
+/// strings that are displayed outside a terminal as well as inside one (for example a
+/// notification reason read by the web UI), so it drops content `strip_control`
+/// deliberately keeps for model fidelity.
+#[must_use]
+pub fn strip_terminal_noise(text: &str) -> String {
+    let stripped = strip_control(text);
+    let mut out = String::with_capacity(stripped.len());
+    for c in stripped.chars() {
+        if is_invisible_format(c) {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{61c}'
+            | '\u{34f}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
+}
+
 /// Remove terminal control sequences, keeping newline and tab.
 #[must_use]
 pub fn strip_control(text: &str) -> String {
@@ -169,6 +204,16 @@ mod tests {
     #[test]
     fn other_control_characters_are_removed() {
         assert_eq!(strip_control("a\u{0}b\u{7}c\u{8}d\u{7f}e"), "abcde");
+    }
+
+    #[test]
+    fn terminal_noise_strips_invisible_format_characters_too() {
+        use super::strip_terminal_noise;
+        // A reason displayed outside a terminal must not carry bidi spoofing or tag-block
+        // smuggling, even though `strip_control` keeps them as content for a model.
+        let dirty = "ok\u{202e}gnp.exe\u{200b}\u{feff}\u{e0041}";
+        assert_eq!(strip_terminal_noise(dirty), "okgnp.exe");
+        assert_eq!(strip_terminal_noise("a\u{1b}[31mb"), "ab");
     }
 
     #[test]

@@ -9,31 +9,29 @@ the engineering. Jev independently assesses completion, requirement satisfaction
 worker health, and drift — and asks for a human when it should. Deterministic Rust code, not the
 model, decides what happens next.
 
-```text
-                        SOFTWARE FACTORY
-   pi / agy / claude / herdr:pane / generic            tests / commands
-                  worker                                      │
-                     │                                        │
-                     └───────────────┬────────────────────────┘
-                                     │  bounded factory evidence
-                                     ▼
-                                  AFTMAN
-                                    Jev (System One)
-                                     │  typed probabilities, one parallel request per selection
-                                     ▼
-                              responsibilities
-                                completion        implementation_complete
-                                                  requirements_satisfied
-                                                  ready_to_finish
-                                verification      tests_sufficient
-                                                  needs_verification
-                                worker health     worker_stuck
-                                                  work_off_track
-                                                  meaningful_progress
-                                human escalation  needs_human
-                                     │
-                                     ▼
-                  continue / steer / stop / retry / verify / finish / escalate
+```mermaid
+flowchart TD
+    W["pi / agy / claude / herdr:pane / generic<br/>coding worker"] -->|"worker activity and bounded evidence"| J
+    T["tests / command evidence"] -->|"bounded facts"| J
+    subgraph AF["AFTMAN"]
+        J["Jev (System One)<br/>typed probabilities,<br/>one parallel request per selection"]
+        R["Responsibilities"]
+        C["completion<br/>implementation_complete · requirements_satisfied · ready_to_finish"]
+        V["verification<br/>tests_sufficient · needs_verification"]
+        K["worker health<br/>worker_stuck · work_off_track · meaningful_progress"]
+        E["human escalation<br/>needs_human"]
+        P["Deterministic Rust policy"]
+        J --> R
+        R --> C
+        R --> V
+        R --> K
+        R --> E
+        C --> P
+        V --> P
+        K --> P
+        E --> P
+    end
+    P -->|"continue / steer / stop / retry / verify / finish / escalate"| W
 ```
 
 **Generative models work. Aftman watches the work.**

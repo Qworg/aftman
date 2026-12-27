@@ -250,12 +250,18 @@ not read yet and are refused if present. Provider settings live in the environme
 | `TYPESAFE_API_KEY` / `AFTMAN_JEV_API_KEY` | Jev credential (never forwarded to workers) |
 | `TYPESAFE_BASE_URL` | provider base URL; must be HTTPS or loopback |
 | `TYPESAFE_DEFAULT_MODEL` / `AFTMAN_JEV_MODEL` | decision model name (e.g. `jev-latest`) |
+| `AFTMAN_JEV_MODELS` | ordered model fallback list, comma-separated (e.g. `jev-strong,jev-latest`); tried on credit/quota, auth, rate-limit, transport, timeout, or server failures, never on malformed answers |
 | `AFTMAN_JEV_TIMEOUT_SECONDS`, `_MAX_RETRIES`, `_MAX_RETRY_AFTER_SECONDS` | request bounds |
 | `AFTMAN_JEV_PAIR_BUDGET_BYTES`, `_REQUEST_BUDGET_BYTES` | request budget caps |
 | `AFTMAN_DATA_DIR`, `AFTMAN_SOCKET` | daemon state directory / socket |
 | `AFTMAN_WEB_TOKEN` | bearer token for the web surface |
 | `AFTMAN_ACK_UNSANDBOXED=1` | client-side acknowledgement for `--permissions auto-approve` |
 | `HERDR_ENV`, `HERDR_PANE_ID`, `HERDR_WORKSPACE_ID`, `HERDR_TAB_ID`, `HERDR_SOCKET_PATH` | herdr session context, forwarded when present |
+
+If Jev's primary model runs out of credits or is unavailable, set
+`AFTMAN_JEV_MODELS=primary,backup,...` to give an ordered list within the configured provider.
+`aftman doctor` prints the list, and each assessment/usage entry records the model that actually
+answered. Model-strength routing across multiple accounts/systems is tracked separately.
 
 Command evidence providers live in `$XDG_CONFIG_HOME/aftman/evidence.toml` (or
 `~/.config/aftman/evidence.toml`); they run with the same scrubbed environment and bounds as

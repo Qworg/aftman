@@ -55,6 +55,9 @@ pub enum SettingsError {
 
     #[error("{0}")]
     Budget(String),
+
+    #[error("AFTMAN_JEV_MODELS is invalid: {0}")]
+    InvalidModels(String),
 }
 
 /// What the client needs to talk to a provider.
@@ -69,8 +72,11 @@ pub struct JevSettings {
     /// refuses to start rather than pretending to supervise.
     pub api_key: Option<String>,
     pub base_url: String,
-    /// The model to request. May be an alias.
+    /// The primary model to request. May be an alias.
     pub model: String,
+    /// Ordered fallback models tried after `model` on credit/quota, auth, transport, rate
+    /// limit, or server failures. Empty when only one model is configured.
+    pub fallback_models: Vec<String>,
     pub timeout: Duration,
     pub retry: RetryPolicy,
     pub budget: Budget,
@@ -82,6 +88,7 @@ impl std::fmt::Debug for JevSettings {
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("base_url", &redact_url(&self.base_url))
             .field("model", &self.model)
+            .field("fallback_models", &self.fallback_models)
             .field("timeout", &self.timeout)
             .field("retry", &self.retry)
             .field("budget", &self.budget)
@@ -95,6 +102,7 @@ impl Default for JevSettings {
             api_key: None,
             base_url: DEFAULT_BASE_URL.to_owned(),
             model: DEFAULT_MODEL.to_owned(),
+            fallback_models: Vec::new(),
             timeout: Duration::from_secs(10),
             retry: RetryPolicy::default(),
             budget: Budget::default(),
@@ -102,7 +110,30 @@ impl Default for JevSettings {
     }
 }
 
+/// The most models one ordered fallback list may contain.
+pub const MAX_MODELS: usize = 16;
+
+/// Longest model name accepted, in characters.
+pub const MAX_MODEL_CHARS: usize = 128;
+
 impl JevSettings {
+    /// The ordered model list: the primary followed by any fallbacks.
+    #[must_use]
+    pub fn model_chain(&self) -> Vec<String> {
+        std::iter::once(self.model.clone())
+            .chain(self.fallback_models.iter().cloned())
+            .collect()
+    }
+
+    /// A copy of these settings targeting one model, with no fallback list.
+    #[must_use]
+    pub fn with_model(&self, model: &str) -> Self {
+        let mut copy = self.clone();
+        copy.model = model.to_owned();
+        copy.fallback_models.clear();
+        copy
+    }
+
     /// The assessment endpoint.
     #[must_use]
     pub fn endpoint(&self) -> String {
@@ -236,6 +267,7 @@ pub const ENV_KEYS: &[&str] = &[
     "TYPESAFE_BASE_URL",
     "TYPESAFE_DEFAULT_MODEL",
     "AFTMAN_JEV_API_KEY",
+    "AFTMAN_JEV_MODELS",
     "AFTMAN_JEV_MODEL",
     "AFTMAN_JEV_TIMEOUT_SECONDS",
     "AFTMAN_JEV_MAX_RETRIES",
@@ -340,8 +372,46 @@ pub fn resolve_with(
     if let Some(url) = lookup("TYPESAFE_BASE_URL") {
         settings.base_url = validate_base_url(&url)?;
     }
-    if let Some(model) = lookup("TYPESAFE_DEFAULT_MODEL").or_else(|| lookup("AFTMAN_JEV_MODEL")) {
+    if let Some(list) = lookup("AFTMAN_JEV_MODELS") {
+        let mut models = Vec::new();
+        for raw in list.split(',') {
+            let model = raw.trim();
+            if model.is_empty() {
+                return Err(SettingsError::InvalidModels(
+                    "empty entry in the comma-separated model list".to_owned(),
+                ));
+            }
+            if model.chars().count() > MAX_MODEL_CHARS {
+                return Err(SettingsError::InvalidModels(format!(
+                    "model name is longer than {MAX_MODEL_CHARS} characters"
+                )));
+            }
+            if model.chars().any(char::is_control) {
+                return Err(SettingsError::InvalidModels(
+                    "model name contains a control character".to_owned(),
+                ));
+            }
+            if !models.iter().any(|existing| existing == model) {
+                models.push(model.to_owned());
+            }
+        }
+        if models.is_empty() {
+            return Err(SettingsError::InvalidModels(
+                "at least one model is required".to_owned(),
+            ));
+        }
+        if models.len() > MAX_MODELS {
+            return Err(SettingsError::InvalidModels(format!(
+                "at most {MAX_MODELS} models may be listed"
+            )));
+        }
+        settings.model = models.remove(0);
+        settings.fallback_models = models;
+    } else if let Some(model) =
+        lookup("TYPESAFE_DEFAULT_MODEL").or_else(|| lookup("AFTMAN_JEV_MODEL"))
+    {
         settings.model = model;
+        settings.fallback_models.clear();
     }
 
     if let Some(raw) = lookup("AFTMAN_JEV_TIMEOUT_SECONDS") {
@@ -461,7 +531,7 @@ fn validate_base_url_inner(raw: &str) -> Result<String, SettingsError> {
 mod tests {
     use super::{
         CredentialSource, JevSettings, SettingsError, describe, parse_env_file, redact_url,
-        resolve, validate_base_url,
+        resolve, resolve_with, validate_base_url,
     };
     use std::collections::BTreeMap;
 
@@ -669,6 +739,49 @@ JUNK LINE
     }
 
     #[test]
+    fn ordered_models_are_parsed_deduplicated_and_override_the_single_model()
+    -> Result<(), SettingsError> {
+        let file = BTreeMap::from([
+            (
+                "AFTMAN_JEV_MODELS".to_owned(),
+                "jev-strong, jev-latest , jev-strong".to_owned(),
+            ),
+            (
+                "TYPESAFE_DEFAULT_MODEL".to_owned(),
+                "ignored-primary".to_owned(),
+            ),
+        ]);
+        let settings = resolve_with(&|_| None, Some(&file))?;
+        assert_eq!(settings.model, "jev-strong");
+        assert_eq!(settings.fallback_models, vec!["jev-latest"]);
+        assert_eq!(settings.model_chain(), vec!["jev-strong", "jev-latest"]);
+        let one = settings.with_model("jev-latest");
+        assert_eq!(one.model, "jev-latest");
+        assert!(one.fallback_models.is_empty());
+
+        let too_many = (0..=super::MAX_MODELS)
+            .map(|n| format!("model-{n}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        for bad in ["a,,b", ",a", "a,", &"x".repeat(129), &too_many] {
+            let file = BTreeMap::from([("AFTMAN_JEV_MODELS".to_owned(), bad.to_owned())]);
+            assert!(
+                matches!(
+                    resolve_with(&|_| None, Some(&file)),
+                    Err(SettingsError::InvalidModels(_))
+                ),
+                "must refuse {bad:?}"
+            );
+        }
+        // Without the list the legacy single-model variable still decides.
+        let file = BTreeMap::from([("AFTMAN_JEV_MODEL".to_owned(), "legacy".to_owned())]);
+        let settings = resolve_with(&|_| None, Some(&file))?;
+        assert_eq!(settings.model, "legacy");
+        assert!(settings.fallback_models.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn a_non_numeric_override_is_reported_with_its_key() {
         let file = BTreeMap::from([("AFTMAN_JEV_MAX_RETRIES".to_owned(), "lots".to_owned())]);
         let error = resolve(Some(&file)).expect_err("must refuse");
@@ -690,7 +803,7 @@ JUNK LINE
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect();
-            super::resolve_with(&|_| None, Some(&file))
+            resolve_with(&|_| None, Some(&file))
         };
         assert!(
             with(&[("AFTMAN_JEV_MAX_RETRIES", "100000")]).is_err(),

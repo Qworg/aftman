@@ -111,6 +111,7 @@ pub fn classify_status(status: u16, body: &[u8]) -> ModelError {
     match status {
         400 | 422 => ModelError::BadRequest(message),
         401 | 403 => ModelError::Auth,
+        402 => ModelError::CreditExhausted(message),
         404 => ModelError::Endpoint,
         429 => ModelError::RateLimited { retry_after: None },
         // 408 is a server-side timeout; treat it as retryable like a 5xx.
@@ -211,6 +212,10 @@ mod tests {
         ));
         assert!(matches!(classify_status(401, b""), ModelError::Auth));
         assert!(matches!(classify_status(403, b""), ModelError::Auth));
+        assert!(matches!(
+            classify_status(402, br#"{"message":"out of credits"}"#),
+            ModelError::CreditExhausted(message) if message.contains("out of credits")
+        ));
         assert!(matches!(classify_status(404, b""), ModelError::Endpoint));
         assert!(matches!(
             classify_status(429, b""),
@@ -226,6 +231,7 @@ mod tests {
     fn retryability_follows_the_classification() {
         assert!(!classify_status(400, b"").is_retryable());
         assert!(!classify_status(401, b"").is_retryable());
+        assert!(!classify_status(402, b"").is_retryable());
         assert!(classify_status(429, b"").is_retryable());
         assert!(classify_status(500, b"").is_retryable());
         assert!(classify_status(408, b"").is_retryable());
@@ -253,6 +259,7 @@ mod tests {
     #[test]
     fn error_codes_are_stable() {
         assert_eq!(classify_status(401, b"").code(), "auth");
+        assert_eq!(classify_status(402, b"").code(), "credit_exhausted");
         assert_eq!(classify_status(429, b"").code(), "rate_limited");
         assert_eq!(classify_status(503, b"").code(), "server");
         assert_eq!(classify_status(422, b"").code(), "bad_request");

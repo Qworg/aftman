@@ -161,7 +161,7 @@ pub fn usage(ctx: &Ctx, since: Option<String>, run_id: Option<String>) -> Result
     Ok(exit::FINISHED)
 }
 
-/// `aftman doctor [--probe] [--probe-workers] [--repo <path>]`.
+/// `aftman doctor [--probe] [--probe-workers] [--models] [--repo <path>]`.
 ///
 /// # Errors
 /// Provider settings that do not resolve.
@@ -169,6 +169,7 @@ pub async fn doctor(
     ctx: &Ctx,
     probe: bool,
     probe_workers: bool,
+    models: bool,
     repo: Option<&Path>,
 ) -> Result<u8, CliError> {
     let data_dir = ctx.data_dir()?;
@@ -213,78 +214,191 @@ pub async fn doctor(
             }
         )?;
     }
-    let settings = ctx
-        .inputs
-        .settings()
-        .map_err(|e| CliError::usage(format!("resolving provider settings: {e}")))?;
-    let view = ctx
-        .inputs
-        .provider_view()
-        .map_err(|e| CliError::usage(format!("resolving provider settings: {e}")))?;
-    outln!("  base url    {}", view.base_url)?;
-    outln!("  model       {}", view.model)?;
-    if !settings.fallback_models.is_empty() {
-        outln!("  fallbacks   {}", settings.fallback_models.join(", "))?;
-    }
-    outln!("  timeout     {:?}", settings.timeout)?;
-    outln!("  retries     {}", settings.retry.max_retries)?;
-    outln!(
-        "  budget      pair {} bytes, request {} bytes",
-        settings.budget.pair_bytes,
-        settings.budget.request_bytes
-    )?;
-    // Presence and source only. Never a value, a prefix, or a length.
-    outln!(
-        "  credential  {}",
-        match view.credential {
-            aftman_jev::CredentialSource::Environment => "set in the environment",
-            aftman_jev::CredentialSource::ConfigFile => "present in the config file",
-            aftman_jev::CredentialSource::Missing => "NOT CONFIGURED",
+    let pool = match ctx.inputs.pool_settings() {
+        Ok(pool) => Some(pool),
+        Err(error) => {
+            let syntax_error = ctx
+                .inputs
+                .config_file
+                .as_deref()
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .is_some_and(|text| toml::from_str::<toml::Value>(&text).is_err());
+            if syntax_error {
+                outln!(
+                    "  INVALID     [jev]: configuration could not be parsed (the error is under \
+                     ensemble)"
+                )?;
+            } else {
+                outln!("  INVALID     [jev]: {error}")?;
+            }
+            problems = true;
+            None
         }
-    )?;
-    outln!(
-        "  endpoint    {}",
-        aftman_jev::redact_url(&settings.endpoint())
-    )?;
-    if !view.loopback {
-        outln!("  transport   HTTPS")?;
-    }
-    // A preflight reports everything that is wrong in one pass, so an unconfigured
-    // provider is recorded rather than returned: the repository and worker sections still
-    // have something useful to say.
-    if !view.configured {
-        outln!()?;
-        outln!("  Configure a provider to supervise with a real model, or pass")?;
-        outln!("  --simulate-model to run offline.")?;
-        problems = true;
-    }
+    };
+    if let Some(pool) = &pool {
+        let settings = pool.primary_settings();
+        let view = pool.view();
+        outln!("  base url    {}", view.base_url)?;
+        outln!("  model       {}", view.model)?;
+        if pool.candidates.len() > 1
+            || pool.systems.len() > 1
+            || pool.systems.keys().any(|k| k != "default")
+        {
+            outln!(
+                "  systems     {}",
+                pool.systems
+                    .iter()
+                    .map(|(name, system)| format!(
+                        "{name} ({}, {})",
+                        aftman_jev::redact_url(&system.base_url),
+                        match system.credential {
+                            aftman_jev::CredentialSource::Environment =>
+                                "credential in environment",
+                            aftman_jev::CredentialSource::ConfigFile => "credential in config file",
+                            aftman_jev::CredentialSource::Missing => "NO CREDENTIAL",
+                        }
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )?;
+            outln!(
+                "  candidates  {}",
+                pool.candidates
+                    .iter()
+                    .map(aftman_jev::ModelRef::label)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )?;
+        }
+        outln!("  timeout     {:?}", settings.timeout)?;
+        outln!("  retries     {}", settings.retry.max_retries)?;
+        outln!(
+            "  budget      pair {} bytes, request {} bytes",
+            settings.budget.pair_bytes,
+            settings.budget.request_bytes
+        )?;
+        // Presence and source only. Never a value, a prefix, or a length.
+        outln!(
+            "  credential  {}",
+            match view.credential {
+                aftman_jev::CredentialSource::Environment => "set in the environment",
+                aftman_jev::CredentialSource::ConfigFile => "present in the config file",
+                aftman_jev::CredentialSource::Missing => "NOT CONFIGURED",
+            }
+        )?;
+        outln!(
+            "  endpoint    {}",
+            aftman_jev::redact_url(&settings.endpoint())
+        )?;
+        if !view.loopback {
+            outln!("  transport   HTTPS")?;
+        }
+        // A preflight reports everything that is wrong in one pass, so an unconfigured
+        // provider is recorded rather than returned: the repository and worker sections still
+        // have something useful to say.
+        if !view.configured {
+            outln!()?;
+            outln!("  Configure a provider to supervise with a real model, or pass")?;
+            outln!("  --simulate-model to run offline.")?;
+            problems = true;
+        }
 
-    if probe && !view.configured {
-        outln!()?;
-        outln!("  probe skipped: no provider is configured")?;
-    } else if probe {
-        outln!()?;
-        outln!("  probing (one billable question, no retries)...")?;
-        let client = aftman_jev::SystemOneClient::new(
-            settings,
-            Arc::new(aftman_jev::ReqwestTransport::new()),
-            Arc::new(SystemClock),
-        );
-        match client.probe().await {
-            Ok(result) => {
-                outln!("  reachable   yes")?;
-                outln!("  answered by {}", result.model)?;
-                outln!("  latency     {:?}", result.latency)?;
-                if let Some(p) = result.probability {
-                    outln!(
-                        "  sample      p = {p:.2} (value is arbitrary; this is a liveness check)"
-                    )?;
+        if probe && !view.configured {
+            outln!()?;
+            outln!("  probe skipped: no provider is configured")?;
+        } else if probe {
+            outln!()?;
+            outln!("  probing (one billable question, no retries)...")?;
+            let engine = aftman_jev::SystemOneEngine::new(
+                pool.clone(),
+                Arc::new(aftman_jev::ReqwestTransport::new()),
+                Arc::new(SystemClock),
+                None,
+            );
+            match engine.probe().await {
+                Ok(result) => {
+                    outln!("  reachable   yes")?;
+                    outln!("  answered by {}", result.model)?;
+                    outln!("  latency     {:?}", result.latency)?;
+                    if let Some(p) = result.probability {
+                        outln!(
+                            "  sample      p = {p:.2} (value is arbitrary; this is a liveness check)"
+                        )?;
+                    }
+                }
+                Err(error) => {
+                    outln!("  reachable   no")?;
+                    outln!("  error       {} ({})", error, error.code())?;
+                    problems = true;
                 }
             }
-            Err(error) => {
-                outln!("  reachable   no")?;
-                outln!("  error       {} ({})", error, error.code())?;
-                problems = true;
+        }
+        if models {
+            if !pool.is_configured() {
+                outln!()?;
+                outln!("  model listing skipped: no provider is configured")?;
+            } else {
+                outln!()?;
+                outln!("  model listing (GET /v1/models per configured system; no tokens)")?;
+                let engine = aftman_jev::SystemOneEngine::new(
+                    pool.clone(),
+                    Arc::new(aftman_jev::ReqwestTransport::new()),
+                    Arc::new(SystemClock),
+                    None,
+                );
+                for listing in engine.list_models().await {
+                    if !listing.configured {
+                        outln!(
+                            "    {}: NO CREDENTIAL (configured candidate(s): {})",
+                            listing.system,
+                            pool.candidates
+                                .iter()
+                                .filter(|c| c.system == listing.system)
+                                .map(aftman_jev::ModelRef::label)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )?;
+                        problems = true;
+                        continue;
+                    }
+                    match listing.result {
+                        Ok(models) => {
+                            outln!("    {}: {} model(s)", listing.system, models.len())?;
+                            for candidate in pool
+                                .candidates
+                                .iter()
+                                .filter(|c| c.system == listing.system)
+                            {
+                                let listed =
+                                    models.iter().any(|model| model.name == candidate.model);
+                                outln!(
+                                    "      candidate {}: {}",
+                                    candidate.label(),
+                                    if listed {
+                                        "listed"
+                                    } else {
+                                        "not in listing (alias?)"
+                                    }
+                                )?;
+                            }
+                            for model in models.iter().take(16) {
+                                outln!("      {}", model.name)?;
+                            }
+                            if models.len() > 16 {
+                                outln!("      … and {} more", models.len() - 16)?;
+                            }
+                        }
+                        Err(error) => {
+                            outln!(
+                                "    {}: couldn't list models: {} ({})",
+                                listing.system,
+                                error,
+                                error.code()
+                            )?;
+                            problems = true;
+                        }
+                    }
+                }
             }
         }
     }

@@ -280,8 +280,9 @@ pub async fn dispatch(cli: Cli) -> Result<u8, CliError> {
         Command::Doctor {
             probe,
             probe_workers,
+            models,
             repo,
-        } => operate::doctor(&ctx, probe, probe_workers, repo.as_deref()).await,
+        } => operate::doctor(&ctx, probe, probe_workers, models, repo.as_deref()).await,
         Command::Serve {
             detached,
             bind,

@@ -1069,6 +1069,67 @@ fn doctor_names_a_config_file_that_is_not_toml_once() {
 }
 
 #[test]
+fn doctor_reports_the_generic_model_pool_and_never_prints_credentials() {
+    let sb = Sandbox::new();
+    let unconfigured = sb.run(&["doctor", "--models"]);
+    assert!(
+        unconfigured
+            .stdout
+            .contains("model listing skipped: no provider is configured"),
+        "{}",
+        unconfigured.stdout
+    );
+
+    let config = sb.dir.path().join("xdgconfig/aftman");
+    std::fs::create_dir_all(&config).expect("config dir");
+    std::fs::write(
+        config.join("config.toml"),
+        r#"[jev]
+candidates = ["typesafe/jev-latest", "openrouter/jev-latest"]
+
+[jev.systems.typesafe]
+base_url = "https://api.typesafe.ai"
+api_key_env = "TYPESAFE_API_KEY"
+
+[jev.systems.openrouter]
+base_url = "https://openrouter.ai/api"
+api_key_env = "OPENROUTER_API_KEY"
+"#,
+    )
+    .expect("config");
+    let out = sb.run_with(&["doctor"], |command| {
+        command.env("TYPESAFE_API_KEY", "super-secret-value");
+    });
+    assert!(out.stdout.contains("systems     "), "{}", out.stdout);
+    assert!(
+        out.stdout
+            .contains("typesafe (https://api.typesafe.ai, credential in environment)"),
+        "{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout
+            .contains("openrouter (https://openrouter.ai/api, NO CREDENTIAL)"),
+        "{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout
+            .contains("candidates  typesafe/jev-latest, openrouter/jev-latest"),
+        "{}",
+        out.stdout
+    );
+    assert!(!out.all().contains("super-secret-value"), "{}", out.all());
+
+    std::fs::write(config.join("config.toml"), "[jev]\nunknown = true\n").expect("config");
+    let bad = sb.run(&["doctor"]);
+    assert!(bad.stdout.contains("INVALID     [jev]:"), "{}", bad.stdout);
+    // A bad [jev] table does not hide the rest of the preflight.
+    assert!(bad.stdout.contains("\nensemble\n"), "{}", bad.stdout);
+    assert!(bad.stdout.contains("\nretries\n"), "{}", bad.stdout);
+}
+
+#[test]
 fn purge_responsibilities_usage_and_doctor() {
     let sb = Sandbox::new();
     let out = sb.run(&sb.run_args(&[]));

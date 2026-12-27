@@ -58,6 +58,9 @@ pub enum SettingsError {
 
     #[error("AFTMAN_JEV_MODELS is invalid: {0}")]
     InvalidModels(String),
+
+    #[error("config.toml [jev]: {0}")]
+    JevConfig(String),
 }
 
 /// What the client needs to talk to a provider.
@@ -295,6 +298,215 @@ pub fn snapshot_env(env: &dyn Fn(&str) -> Option<String>) -> BTreeMap<String, St
         .collect()
 }
 
+/// The most provider systems one configuration may describe.
+pub const MAX_SYSTEMS: usize = 16;
+
+/// One model on one configured provider system.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelRef {
+    pub system: String,
+    pub model: String,
+}
+
+impl ModelRef {
+    /// The configuration spelling, `<system>/<model>`.
+    #[must_use]
+    pub fn label(&self) -> String {
+        format!("{}/{}", self.system, self.model)
+    }
+
+    /// Parse `<system>/<model>`: the system has no slash, the model may carry one
+    /// (OpenRouter model ids sometimes do).
+    ///
+    /// # Errors
+    /// An empty side, a missing separator, or a model name over the cap.
+    pub fn parse(label: &str) -> Result<Self, String> {
+        let trimmed = label.trim();
+        let Some((system, model)) = trimmed.split_once('/') else {
+            return Err(format!("`{trimmed}` must be `<system>/<model>`"));
+        };
+        let system = system.trim();
+        let model = model.trim();
+        if system.is_empty() || model.is_empty() {
+            return Err(format!("`{trimmed}` must have both a system and a model"));
+        }
+        if !valid_system_name(system) {
+            return Err(format!(
+                "system name `{system}` must be 1-32 lowercase letters, digits, `_` or `-`, starting with a letter"
+            ));
+        }
+        validate_model_name(model)?;
+        Ok(Self {
+            system: system.to_owned(),
+            model: model.to_owned(),
+        })
+    }
+}
+
+fn valid_system_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    name.len() <= 32
+        && first.is_ascii_lowercase()
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    name.len() <= 128
+        && (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn validate_model_name(model: &str) -> Result<(), String> {
+    if model.is_empty() {
+        return Err("model name is empty".to_owned());
+    }
+    if model.chars().count() > MAX_MODEL_CHARS {
+        return Err(format!(
+            "model name is longer than {MAX_MODEL_CHARS} characters"
+        ));
+    }
+    if model.chars().any(char::is_control) {
+        return Err("model name contains a control character".to_owned());
+    }
+    Ok(())
+}
+
+/// One provider account/system: an endpoint and where its credential comes from.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SystemSettings {
+    pub name: String,
+    pub base_url: String,
+    /// Resolved from the environment or `.env`, never stored in `config.toml` by name
+    /// indirection. `None` means the account is not available in this environment.
+    pub api_key: Option<String>,
+    pub credential: CredentialSource,
+    /// The variable named in `config.toml`, if configured there (for diagnostics).
+    pub api_key_env: Option<String>,
+}
+
+impl std::fmt::Debug for SystemSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SystemSettings")
+            .field("name", &self.name)
+            .field("base_url", &redact_url(&self.base_url))
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("credential", &self.credential)
+            .field("api_key_env", &self.api_key_env)
+            .finish()
+    }
+}
+
+/// The generic model-selection configuration: which systems/accounts are configured,
+/// which models can be used, and the user-chosen ordered shortlist.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelPoolSettings {
+    pub systems: BTreeMap<String, SystemSettings>,
+    /// Ordered candidates. Each is on one of `systems`.
+    pub candidates: Vec<ModelRef>,
+    pub timeout: Duration,
+    pub retry: RetryPolicy,
+    pub budget: Budget,
+}
+
+impl ModelPoolSettings {
+    /// Whether at least one candidate's system has a credential.
+    #[must_use]
+    pub fn is_configured(&self) -> bool {
+        self.candidates.iter().any(|candidate| {
+            self.systems
+                .get(&candidate.system)
+                .is_some_and(|system| system.api_key.is_some())
+        })
+    }
+
+    /// Candidates that can actually be called in this environment, in order.
+    #[must_use]
+    pub fn available_candidates(&self) -> Vec<&ModelRef> {
+        self.candidates
+            .iter()
+            .filter(|candidate| {
+                self.systems
+                    .get(&candidate.system)
+                    .is_some_and(|system| system.api_key.is_some())
+            })
+            .collect()
+    }
+
+    /// The settings for one candidate with no fallback list.
+    #[must_use]
+    pub fn candidate_settings(&self, candidate: &ModelRef) -> JevSettings {
+        let system = self
+            .systems
+            .get(&candidate.system)
+            .cloned()
+            .unwrap_or_else(|| SystemSettings {
+                name: candidate.system.clone(),
+                base_url: DEFAULT_BASE_URL.to_owned(),
+                api_key: None,
+                credential: CredentialSource::Missing,
+                api_key_env: None,
+            });
+        JevSettings {
+            api_key: system.api_key,
+            base_url: system.base_url,
+            model: candidate.model.clone(),
+            fallback_models: Vec::new(),
+            timeout: self.timeout,
+            retry: self.retry,
+            budget: self.budget,
+        }
+    }
+
+    /// The primary candidate's settings (for callers that only need endpoint/timeout/budget
+    /// or the legacy single-system view).
+    #[must_use]
+    pub fn primary_settings(&self) -> JevSettings {
+        self.candidates.first().map_or_else(
+            || JevSettings {
+                timeout: self.timeout,
+                retry: self.retry,
+                budget: self.budget,
+                ..JevSettings::default()
+            },
+            |candidate| self.candidate_settings(candidate),
+        )
+    }
+
+    /// A redacted description for `status`/`doctor`: the primary system/model/endpoint and
+    /// whether any candidate is callable.
+    #[must_use]
+    pub fn view(&self) -> SettingsView {
+        let primary = self.candidates.first();
+        let system = primary.and_then(|c| self.systems.get(&c.system));
+        let configured = self.is_configured();
+        let credential = if !configured {
+            CredentialSource::Missing
+        } else {
+            system.map_or(CredentialSource::Missing, |s| s.credential)
+        };
+        SettingsView {
+            configured,
+            credential,
+            model: primary.map_or_else(String::new, |c| c.model.clone()),
+            base_url: system.map_or_else(String::new, |s| redact_url(&s.base_url)),
+            loopback: system.is_some_and(|s| {
+                JevSettings {
+                    base_url: s.base_url.clone(),
+                    ..JevSettings::default()
+                }
+                .is_loopback()
+            }),
+        }
+    }
+}
+
 /// Where the credential came from. Never the credential itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredentialSource {
@@ -453,6 +665,192 @@ pub fn resolve_with(
     Ok(settings)
 }
 
+/// The `[jev]` table of `config.toml` (only the fields this release reads; the outer file
+/// parser ignores other tables like `[web]` and `[ensemble]`).
+#[derive(Debug, Default, serde::Deserialize)]
+struct JevConfigFile {
+    #[serde(default)]
+    jev: Option<JevTable>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JevTable {
+    #[serde(default)]
+    candidates: Vec<String>,
+    #[serde(default)]
+    systems: BTreeMap<String, JevSystemTable>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JevSystemTable {
+    base_url: String,
+    api_key_env: String,
+}
+
+/// Resolve the generic model pool from the environment, the provider `.env` map, and the
+/// `config.toml` source (which may contain `[jev]`). With no `[jev]` table (or an empty
+/// one), the legacy single-system environment configuration is expanded to one `default`
+/// system and the candidates from `AFTMAN_JEV_MODELS` / the single-model setting.
+///
+/// # Errors
+/// Any invalid env value, invalid `[jev]` table, unknown system referenced by a candidate,
+/// invalid base URL, or empty/invalid candidate list.
+pub fn resolve_pool_with(
+    env: &dyn Fn(&str) -> Option<String>,
+    file: Option<&BTreeMap<String, String>>,
+    config_toml: Option<&str>,
+) -> Result<ModelPoolSettings, SettingsError> {
+    let legacy = resolve_with(env, file)?;
+    let configured_table = match config_toml {
+        Some(source) => {
+            let parsed: JevConfigFile = toml::from_str(source)
+                .map_err(|e| SettingsError::JevConfig(e.message().to_owned()))?;
+            parsed
+                .jev
+                .filter(|table| !table.candidates.is_empty() || !table.systems.is_empty())
+        }
+        None => None,
+    };
+    let Some(table) = configured_table else {
+        let source = credential_source(env, file, &["TYPESAFE_API_KEY", "AFTMAN_JEV_API_KEY"]);
+        let mut systems = BTreeMap::new();
+        systems.insert(
+            "default".to_owned(),
+            SystemSettings {
+                name: "default".to_owned(),
+                base_url: legacy.base_url.clone(),
+                api_key: legacy.api_key.clone(),
+                credential: source,
+                api_key_env: None,
+            },
+        );
+        let candidates = legacy
+            .model_chain()
+            .into_iter()
+            .map(|model| ModelRef {
+                system: "default".to_owned(),
+                model,
+            })
+            .collect();
+        return Ok(ModelPoolSettings {
+            systems,
+            candidates,
+            timeout: legacy.timeout,
+            retry: legacy.retry,
+            budget: legacy.budget,
+        });
+    };
+
+    if table.systems.len() > MAX_SYSTEMS {
+        return Err(SettingsError::JevConfig(format!(
+            "at most {MAX_SYSTEMS} systems may be configured"
+        )));
+    }
+    if table.candidates.is_empty() {
+        return Err(SettingsError::JevConfig(
+            "[jev].candidates must list at least one `<system>/<model>`".to_owned(),
+        ));
+    }
+    if table.candidates.len() > MAX_MODELS {
+        return Err(SettingsError::JevConfig(format!(
+            "[jev].candidates may list at most {MAX_MODELS} models"
+        )));
+    }
+
+    let mut systems: BTreeMap<String, SystemSettings> = BTreeMap::new();
+    for (name, system) in &table.systems {
+        if !valid_system_name(name) {
+            return Err(SettingsError::JevConfig(format!(
+                "system name `{name}` must be 1-32 lowercase letters, digits, `_` or `-`, starting with a letter"
+            )));
+        }
+        if !valid_env_name(&system.api_key_env) {
+            return Err(SettingsError::JevConfig(format!(
+                "system `{name}`: api_key_env `{}` is not a valid environment variable name",
+                system.api_key_env
+            )));
+        }
+        let base_url = validate_base_url(&system.base_url)?;
+        let raw_key = env(&system.api_key_env)
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                file.and_then(|f| f.get(&system.api_key_env))
+                    .filter(|v| !v.trim().is_empty())
+                    .cloned()
+            });
+        let credential = if env(&system.api_key_env)
+            .filter(|v| !v.trim().is_empty())
+            .is_some()
+        {
+            CredentialSource::Environment
+        } else if raw_key.is_some() {
+            CredentialSource::ConfigFile
+        } else {
+            CredentialSource::Missing
+        };
+        systems.insert(
+            name.clone(),
+            SystemSettings {
+                name: name.to_string(),
+                base_url,
+                api_key: raw_key,
+                credential,
+                api_key_env: Some(system.api_key_env.clone()),
+            },
+        );
+    }
+
+    let mut candidates: Vec<ModelRef> = Vec::new();
+    for label in &table.candidates {
+        let candidate = ModelRef::parse(label).map_err(SettingsError::JevConfig)?;
+        if !systems.contains_key(&candidate.system) {
+            return Err(SettingsError::JevConfig(format!(
+                "candidate `{}` names system `{}`, which is not in [jev.systems]",
+                candidate.label(),
+                candidate.system
+            )));
+        }
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    if candidates.is_empty() {
+        return Err(SettingsError::JevConfig(
+            "[jev].candidates must list at least one valid `<system>/<model>`".to_owned(),
+        ));
+    }
+
+    Ok(ModelPoolSettings {
+        systems,
+        candidates,
+        timeout: legacy.timeout,
+        retry: legacy.retry,
+        budget: legacy.budget,
+    })
+}
+
+fn credential_source(
+    env: &dyn Fn(&str) -> Option<String>,
+    file: Option<&BTreeMap<String, String>>,
+    keys: &[&str],
+) -> CredentialSource {
+    if keys
+        .iter()
+        .any(|key| env(key).is_some_and(|value| !value.trim().is_empty()))
+    {
+        CredentialSource::Environment
+    } else if keys.iter().any(|key| {
+        file.and_then(|f| f.get(*key))
+            .is_some_and(|value| !value.trim().is_empty())
+    }) {
+        CredentialSource::ConfigFile
+    } else {
+        CredentialSource::Missing
+    }
+}
+
 fn parse_u64(key: &str, raw: &str) -> Result<u64, SettingsError> {
     raw.trim()
         .parse::<u64>()
@@ -530,8 +928,8 @@ fn validate_base_url_inner(raw: &str) -> Result<String, SettingsError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CredentialSource, JevSettings, SettingsError, describe, parse_env_file, redact_url,
-        resolve, resolve_with, validate_base_url,
+        CredentialSource, JevSettings, ModelRef, SettingsError, describe, parse_env_file,
+        redact_url, resolve, resolve_pool_with, resolve_with, validate_base_url,
     };
     use std::collections::BTreeMap;
 
@@ -778,6 +1176,152 @@ JUNK LINE
         let settings = resolve_with(&|_| None, Some(&file))?;
         assert_eq!(settings.model, "legacy");
         assert!(settings.fallback_models.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn generic_pool_resolves_systems_shortlist_and_missing_credentials() -> Result<(), SettingsError>
+    {
+        let config = r#"
+[web]
+enabled = true
+
+[ensemble]
+enabled = false
+
+[jev]
+candidates = [
+  "typesafe/jev-strong",
+  "typesafe/jev-latest",
+  "openrouter/jev-latest",
+  "local/jev",
+  "typesafe/jev-strong",
+]
+
+[jev.systems.typesafe]
+base_url = "https://api.typesafe.ai"
+api_key_env = "TYPESAFE_API_KEY"
+
+[jev.systems.openrouter]
+base_url = "https://openrouter.ai/api"
+api_key_env = "OPENROUTER_API_KEY"
+
+[jev.systems.local]
+base_url = "http://127.0.0.1:9000"
+api_key_env = "LOCAL_JEV_KEY"
+"#;
+        let env = |key: &str| match key {
+            "TYPESAFE_API_KEY" => Some("ts-key".to_owned()),
+            _ => None,
+        };
+        let file = BTreeMap::from([("OPENROUTER_API_KEY".to_owned(), "or-key".to_owned())]);
+        let pool = resolve_pool_with(&env, Some(&file), Some(config))?;
+        assert_eq!(pool.systems.len(), 3);
+        assert_eq!(
+            pool.systems["typesafe"].credential,
+            CredentialSource::Environment
+        );
+        assert_eq!(
+            pool.systems["openrouter"].credential,
+            CredentialSource::ConfigFile
+        );
+        assert_eq!(pool.systems["local"].credential, CredentialSource::Missing);
+        // Duplicate candidate removed, order preserved.
+        assert_eq!(
+            pool.candidates
+                .iter()
+                .map(ModelRef::label)
+                .collect::<Vec<_>>(),
+            vec![
+                "typesafe/jev-strong",
+                "typesafe/jev-latest",
+                "openrouter/jev-latest",
+                "local/jev",
+            ]
+        );
+        assert!(pool.is_configured());
+        assert_eq!(
+            pool.available_candidates()
+                .iter()
+                .map(|c| c.label())
+                .collect::<Vec<_>>(),
+            vec![
+                "typesafe/jev-strong",
+                "typesafe/jev-latest",
+                "openrouter/jev-latest",
+            ]
+        );
+        let view = pool.view();
+        assert!(view.configured);
+        assert_eq!(view.model, "jev-strong");
+        assert_eq!(view.base_url, "https://api.typesafe.ai");
+        assert_eq!(
+            pool.candidate_settings(&pool.candidates[2])
+                .api_key
+                .as_deref(),
+            Some("or-key")
+        );
+        assert!(
+            pool.candidate_settings(&pool.candidates[3])
+                .api_key
+                .is_none()
+        );
+        // Credentials never render through Debug.
+        let rendered = format!("{pool:?}");
+        assert!(!rendered.contains("ts-key"), "{rendered}");
+        assert!(!rendered.contains("or-key"), "{rendered}");
+
+        // Errors name the problem.
+        for (bad, needle) in [
+            (
+                "[jev]\ncandidates = [\"nope/jev\"]\n",
+                "not in [jev.systems]",
+            ),
+            (
+                "[jev]\ncandidates = [\"typesafe/jev\"]\n[jev.systems.typesafe]\nbase_url = \"http://remote.example\"\napi_key_env = \"K\"\n",
+                "cleartext",
+            ),
+            (
+                "[jev]\ncandidates = [\"bad\"]\n[jev.systems.typesafe]\nbase_url = \"https://api.typesafe.ai\"\napi_key_env = \"K\"\n",
+                "system",
+            ),
+            (
+                "[jev]\ncandidates = [\"typesafe/jev\"]\n[jev.systems.typesafe]\nbase_url = \"https://api.typesafe.ai\"\napi_key_env = \"not a var\"\n",
+                "valid environment variable",
+            ),
+            ("[jev]\nunknown = true\n", "unknown"),
+        ] {
+            let error = resolve_pool_with(&|_| None, None, Some(bad)).expect_err("must refuse");
+            assert!(
+                error.to_string().contains(needle),
+                "expected {needle:?} in {error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_models_expand_to_the_default_system_pool() -> Result<(), SettingsError> {
+        let env = |key: &str| match key {
+            "TYPESAFE_API_KEY" => Some("k".to_owned()),
+            "AFTMAN_JEV_MODELS" => Some("jev-a,jev-b".to_owned()),
+            _ => None,
+        };
+        let pool = resolve_pool_with(&env, None, None)?;
+        assert_eq!(pool.systems.len(), 1);
+        assert_eq!(
+            pool.systems["default"].credential,
+            CredentialSource::Environment
+        );
+        assert_eq!(
+            pool.candidates
+                .iter()
+                .map(ModelRef::label)
+                .collect::<Vec<_>>(),
+            vec!["default/jev-a", "default/jev-b"]
+        );
+        let view = pool.view();
+        assert_eq!(view.model, "jev-a");
         Ok(())
     }
 

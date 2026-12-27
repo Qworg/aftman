@@ -61,9 +61,9 @@ The repository is a Rust workspace at version `0.1.0` (Rust **1.95** minimum):
   and herdr integration (pane backend and Level 1 notifications).
 - **Store** (`aftman-store`): crash-safe per-run state snapshots and append-only `events.jsonl`.
 
-Known boundaries: `[jev]`, `[jev.budget]`, `[obs]`, `[runtime]`, `[herdr]`, and most `[workers]`
-keys drawn in the full design are **refused as unknown** rather than silently ignored (see
-[Configuration](#configuration)); M7 S3 (`[ensemble.judge]` / R1 cross-model judge) is not built;
+Known boundaries: `[jev]` is read for its `candidates`/`systems` tables, while `[jev.budget]`,
+`[obs]`, `[runtime]`, `[herdr]`, and most `[workers]` keys drawn in the full design are **refused
+as unknown** rather than silently ignored (see [Configuration](#configuration)); M7 S3 (`[ensemble.judge]` / R1 cross-model judge) is not built;
 `agy` and `pi` do not yet parse structured verifier output the way `claude` does; v1 supervises one
 worker at a time; Linux/macOS only.
 
@@ -190,7 +190,7 @@ aftman answer <run-id> <escalation-id> [--accept | --recheck | --stop | --claim-
 aftman purge <run-id> | --all
 aftman responsibilities list | show <id>
 aftman usage [--since 7d] [--run-id ID]
-aftman doctor [--repo PATH] [--probe] [--probe-workers]
+aftman doctor [--repo PATH] [--probe] [--probe-workers] [--models]
 ```
 
 Escalations are first-class. `aftman run` prints the escalation id, the question, and the exact
@@ -214,6 +214,19 @@ and open escalations so "why did it do that?" is answerable without rerunning an
 rather than a silent default.
 
 ```toml
+[jev]
+# Ordered model shortlist across systems/accounts; each "<system>/<model>". With no [jev]
+# table, TYPESAFE_API_KEY/BASE_URL/DEFAULT_MODEL and AFTMAN_JEV_MODELS define one "default" system.
+candidates = ["typesafe/jev-latest"]
+
+[jev.systems.typesafe]
+base_url = "https://api.typesafe.ai"
+api_key_env = "TYPESAFE_API_KEY"   # variable in env or ~/.config/aftman/.env
+
+# [jev.systems.openrouter]
+# base_url = "https://openrouter.ai/api"
+# api_key_env = "OPENROUTER_API_KEY"
+
 [workers]
 resume_on_retry = false            # read; --resume-on-retry turns it on for one run
 
@@ -240,17 +253,19 @@ allowed_repo_roots = ["/home/me/Development"]   # defaults to $HOME under loopba
 allowed_hosts = []                  # extra Host values, e.g. a tailnet hostname
 ```
 
-Other sections in the design (`[jev]`, `[jev.budget]`, `[obs]`, `[runtime]`, `[herdr]`,
-`[workers.permissions]`, `[workers.pi]`, `[workers] trust_project_config`, `[ensemble.judge]`) are
-not read yet and are refused if present. Provider settings live in the environment or
-`~/.config/aftman/.env` (environment wins):
+`[jev]` is read by `aftman-jev`: `[jev].candidates` is the user-chosen ordered shortlist and
+`[jev.systems.<name>]` describes each provider system/account (`base_url` and the environment
+variable named by `api_key_env`). Other sections in the design (`[jev.budget]`, `[obs]`,
+`[runtime]`, `[herdr]`, `[workers.permissions]`, `[workers.pi]`, `[workers] trust_project_config`,
+`[ensemble.judge]`) are not read yet and are refused if present. The legacy single-system provider
+settings live in the environment or `~/.config/aftman/.env` (environment wins):
 
 | Variable | Purpose |
 | --- | --- |
 | `TYPESAFE_API_KEY` / `AFTMAN_JEV_API_KEY` | Jev credential (never forwarded to workers) |
 | `TYPESAFE_BASE_URL` | provider base URL; must be HTTPS or loopback |
 | `TYPESAFE_DEFAULT_MODEL` / `AFTMAN_JEV_MODEL` | decision model name (e.g. `jev-latest`) |
-| `AFTMAN_JEV_MODELS` | ordered model fallback list, comma-separated (e.g. `jev-strong,jev-latest`); tried on credit/quota, auth, rate-limit, transport, timeout, or server failures, never on malformed answers |
+| `AFTMAN_JEV_MODELS` | ordered model fallback list for the legacy single-system configuration, comma-separated (e.g. `jev-strong,jev-latest`); tried on credit/quota, auth, rate-limit, transport, timeout, or server failures, never on malformed answers; ignored when `[jev]` configures systems/candidates |
 | `AFTMAN_JEV_TIMEOUT_SECONDS`, `_MAX_RETRIES`, `_MAX_RETRY_AFTER_SECONDS` | request bounds |
 | `AFTMAN_JEV_PAIR_BUDGET_BYTES`, `_REQUEST_BUDGET_BYTES` | request budget caps |
 | `AFTMAN_DATA_DIR`, `AFTMAN_SOCKET` | daemon state directory / socket |
@@ -258,10 +273,14 @@ not read yet and are refused if present. Provider settings live in the environme
 | `AFTMAN_ACK_UNSANDBOXED=1` | client-side acknowledgement for `--permissions auto-approve` |
 | `HERDR_ENV`, `HERDR_PANE_ID`, `HERDR_WORKSPACE_ID`, `HERDR_TAB_ID`, `HERDR_SOCKET_PATH` | herdr session context, forwarded when present |
 
-If Jev's primary model runs out of credits or is unavailable, set
-`AFTMAN_JEV_MODELS=primary,backup,...` to give an ordered list within the configured provider.
-`aftman doctor` prints the list, and each assessment/usage entry records the model that actually
-answered. Model-strength routing across multiple accounts/systems is tracked separately.
+If Jev's primary model runs out of credits or is unavailable, use `[jev].candidates` to give an
+ordered list across configured systems (or `AFTMAN_JEV_MODELS=primary,backup,...` for one legacy
+system). A candidate on a system whose credential is missing is skipped; fallback happens on
+credit/quota (402), auth, rate-limit, transport, timeout, or server errors, never on malformed
+answers. `aftman doctor` prints the systems/candidates and `aftman doctor --models` queries each
+configured system's `GET /v1/models` listing and checks the shortlist against it without spending
+tokens. Each assessment/usage entry records the model that actually answered. Model-strength
+routing and a full account/system discovery UI are tracked in #47.
 
 Command evidence providers live in `$XDG_CONFIG_HOME/aftman/evidence.toml` (or
 `~/.config/aftman/evidence.toml`); they run with the same scrubbed environment and bounds as
@@ -279,7 +298,8 @@ aftman doctor --probe-workers          # one trivial turn per installed CLI, dec
 
 `doctor` re-derives the flag list from the argv each backend actually builds, so CLI drift is
 reported before a run; `--probe-workers` also verifies `pi --mode rpc` before `--steer` is unlocked
-on that machine. The full protocol, evidence recording steps, and pass criteria are in
+on that machine; `--models` queries each configured provider system's model listing and checks the
+chosen shortlist without spending tokens. The full protocol, evidence recording steps, and pass criteria are in
 [docs/10-live-validation.md](docs/10-live-validation.md).
 
 ## Web UI and remote access

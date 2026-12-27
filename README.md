@@ -1,76 +1,292 @@
 # aftman
 
 A software-factory foreman. `aftman` puts a fast, **calibrated decision model** (TypeSafe's Jev)
-above slower coding agents (**pi**, **agy**, **claude**) and supervises their work against the
-original job.
+above slower coding agents (**pi**, **agy**, **claude**, a generic command, or an agent in a herdr
+pane) and supervises their work against the original job.
 
-Give it a ticket, a specification, a bug report, or any free-form software job. A coding agent
-does the engineering. Jev independently assesses completion, requirement satisfaction, test
-sufficiency, worker health, and drift — and asks for a human when it should. Deterministic code,
-not the model, decides what happens next.
+Give it a ticket, a specification, a bug report, or any free-form software job. A coding agent does
+the engineering. Jev independently assesses completion, requirement satisfaction, test sufficiency,
+worker health, and drift — and asks for a human when it should. Deterministic Rust code, not the
+model, decides what happens next.
 
 ```text
                         SOFTWARE FACTORY
-   pi / agy / claude          pi / agy / claude            tests
-        worker                      worker                   │
-           │                           │                     │
-           └───────────────┬───────────┴─────────────────────┘
-                           │  bounded factory evidence
-                           ▼
-                        AFTMAN
-                          Jev  (System One)
-                           │  probabilities, one parallel request
-                           ▼
-                 responsibilities
-                   completion        implementation_complete  .91
-                                     requirements_satisfied   .79
-                                     ready_to_finish          .21
-                   verification      tests_sufficient         .34
-                                     needs_verification       .82
-                   worker health     worker_stuck             .02
-                                     work_off_track           .06
-                                     meaningful_progress      .94
-                   human escalation  needs_human              .01
-                           │
-                           ▼
-                    continue / steer / stop / retry / verify / finish
+   pi / agy / claude / herdr:pane / generic            tests / commands
+                  worker                                      │
+                     │                                        │
+                     └───────────────┬────────────────────────┘
+                                     │  bounded factory evidence
+                                     ▼
+                                  AFTMAN
+                                    Jev (System One)
+                                     │  typed probabilities, one parallel request per selection
+                                     ▼
+                              responsibilities
+                                completion        implementation_complete
+                                                  requirements_satisfied
+                                                  ready_to_finish
+                                verification      tests_sufficient
+                                                  needs_verification
+                                worker health     worker_stuck
+                                                  work_off_track
+                                                  meaningful_progress
+                                human escalation  needs_human
+                                     │
+                                     ▼
+                  continue / steer / stop / retry / verify / finish / escalate
 ```
 
 **Generative models work. Aftman watches the work.**
 
-## Status
+## What is built
 
-**Milestones M0-M4 are built.** There is a runtime that supervises a coding agent against a job
-(deterministic policy over a decision model's probabilities, with an offline simulated model and
-worker for tests and `aftman demo`), a file-backed append-only run store, a daemon that serves a
-Unix-socket protocol, and three clients for it: a command line, a terminal UI, and a browser at
-`127.0.0.1:8787` (off unless `[web] enabled = true` or `serve --bind`). The herdr integration (M6)
-is not built; the docs describe it as design.
+The repository is a Rust workspace at version `0.1.0` (Rust **1.95** minimum):
+
+- **Supervisor runtime** (`aftman-daemon`, `aftman-core`): one active coding worker supervised
+  against a free-form job; bounded observations; deterministic policy over Jev's probabilities;
+  append-only, replayable event logs; restart recovery; cancellation and worker termination.
+- **Decision model client** (`aftman-jev`): the only crate that knows Jev's wire contract,
+  request budgeting, retries, redaction, and usage accounting.
+- **Workers** (`aftman-workers`): `pi`, `agy`, `claude`, `generic`, `simulated`, and **`herdr:pane`**
+  (drive an agent in a sibling herdr pane, with real steering, `blocked` escalation, and clean
+  fallback to a subprocess when `HERDR_ENV` is unset). Structured stream decoding, live steering
+  where supported, `--resume-on-retry`, and termination of the whole worker process group.
+- **Verifier missions**: an independent verifier worker checks the result; the repository tree is
+  fingerprinted before/after to detect verifier edits; claude verifiers receive
+  `--json-schema` and return a bounded structured `EvidenceResult` in
+  `worker_activity.evidence_result` (evidence for Jev, never a probability).
+- **Policy and ensemble** (`aftman-core`): bundled responsibilities for completion, verification,
+  worker health, repository instructions, and human escalation. The ensemble adds R0 evidence
+  refresh, R2 same-model reframing, and R3 human answers; `--ensemble` enables the uncertainty
+  band. R1 cross-model independent judge (M7 S3) is still pending.
+- **Daemon and surfaces**: a Unix-socket NDJSON protocol, an HTTP/SSE browser UI, a terminal TUI,
+  and herdr integration (pane backend and Level 1 notifications).
+- **Store** (`aftman-store`): crash-safe per-run state snapshots and append-only `events.jsonl`.
+
+Known boundaries: `[jev]`, `[jev.budget]`, `[obs]`, `[runtime]`, `[herdr]`, and most `[workers]`
+keys drawn in the full design are **refused as unknown** rather than silently ignored (see
+[Configuration](#configuration)); M7 S3 (`[ensemble.judge]` / R1 cross-model judge) is not built;
+`agy` and `pi` do not yet parse structured verifier output the way `claude` does; v1 supervises one
+worker at a time; Linux/macOS only.
+
+## Quick start
+
+Build the binary (the workspace floor is Rust 1.95, set by a security fix in `gix`):
 
 ```bash
-cargo build --release                     # the binary is target/release/aftman
-aftman demo                               # simulated worker and model, no network, no credentials
-aftman run --repo . --job "Add retries"   # starts the daemon on first use; needs a provider,
-                                          #   or add --simulate-model to run offline
-aftman run --repo . --job "..." --no-daemon   # embed the runtime in this process (CI, scripts)
-aftman ls | show <run> | logs <run> -f | decisions <run>
-aftman steer <run> "..." | cancel <run> | answer <run> <escalation> --accept
-aftman watch <run>                        # terminal UI
-aftman status | stop | doctor
-aftman serve --bind 127.0.0.1:8787     # the browser UI and the HTTP API
+cargo build --release
+./target/release/aftman --help
 ```
 
-Exit codes: `0` finished, `1` failed or cancelled, `2` configuration or usage error, `3` a person
-must look (an escalation). The full command surface, flags and behaviour are in
-[docs/07-surfaces.md](docs/07-surfaces.md). A daemon keeps the environment it was started with;
-see there before relying on a key exported in your shell.
+Run the fully offline demo — simulated worker and simulated decision model, no network, no
+credentials, no agent binary, and it does not modify the repository:
 
-### Reaching the UI from another device
+```bash
+aftman demo
+```
 
-The web surface binds loopback by default and needs no token there. To reach it from a laptop or a
-phone, use Tailscale rather than opening a port — `tailscale serve` proxies to the loopback bind,
-so the port is never exposed on a physical interface and Tailscale terminates HTTPS with a tailnet
-certificate:
+Run a real supervised job. The default is through a daemon, started automatically on first use:
+
+```bash
+# Jev credentials: environment or ~/.config/aftman/.env (repository .env files are never loaded)
+export TYPESAFE_API_KEY="..."
+# export TYPESAFE_BASE_URL="https://api.typesafe.ai"    # or a loopback URL
+aftman doctor --repo ./some-repo --probe             # preflight + one billable Jev question
+aftman run --repo ./some-repo --job "Add retries with backoff and tests" --worker pi
+```
+
+`--simulate-model` keeps the real worker but uses the offline simulated decision model (useful for
+trying a backend without spending Jev tokens). `--no-daemon` embeds the runtime in the CLI process
+instead of talking to a daemon (for CI and scripts).
+
+Exit codes:
+
+| Code | Meaning |
+| --- | --- |
+| `0` | finished |
+| `1` | failed, stopped, cancelled, or the operation did not take effect |
+| `2` | configuration, credential, or usage error |
+| `3` | needs a human — an escalation is open |
+
+The daemon keeps the environment of the shell that started it; each run forwards a small default
+allowlist (`PATH`, virtualenv, `SSH_AUTH_SOCK`, locale, `HERDR_*` when present) plus any
+`--pass-env KEY`, and never forwards the supervisor's credentials. See
+[docs/07-surfaces.md](docs/07-surfaces.md) and [docs/08-security.md](docs/08-security.md).
+
+## Running jobs
+
+```bash
+aftman run [OPTIONS] --repo <REPO> (--job <TEXT> | --job-file <PATH>)
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--worker <name>` | `simulated` (default), `pi`, `agy`, `claude`, `generic`, or `herdr:pane` |
+| `--kind <agent>` | required with `--worker herdr:pane`; the herdr agent kind, e.g. `claude` |
+| `--cmd <template>` | argv template for `--worker generic`; placeholders `{mission_file}`, `{repo}`, `{model}`, `{mission}` |
+| `--permissions <mode>` | `sandboxed` (default), `auto-approve`, `interactive` (only on `herdr:pane`) |
+| `--external-sandbox` | assert isolation comes from a container/VM/throwaway checkout; required to make `sandboxed` honest for `pi` |
+| `--model <name>` | model requested from the decision provider |
+| `--effort <level>` | reasoning effort where the backend accepts one |
+| `--steer` | prefer a live-input mode where one exists (`pi --mode rpc`); gated by `doctor --probe-workers` |
+| `--verify <policy>` | `when-asked` (default), `always`, or `never` independent verification |
+| `--ensemble` | enable the uncertainty band and second-opinion path for this run over the `[ensemble]` config table |
+| `--resume-on-retry` | on a retry, resume the replaced backend session (`claude --resume`, `agy --conversation`) |
+| `--escalation-timeout <SECONDS>` | stop waiting in `needs_human` after N seconds, leaving the question recorded (exit `3`) |
+| `--simulate-model` | use the offline simulated decision model instead of Jev |
+| `--pass-env <KEY>` | forward one variable from the client shell to workers/evidence commands (repeatable) |
+| `--no-daemon` | run embedded in this process (no daemon/socket/web) |
+| `--quiet` | suppress per-event output |
+| `--socket <PATH>` / `--data-dir <PATH>` | daemon endpoint / state directory overrides |
+
+Workers and permissions:
+
+- **`pi` / `agy` / `claude`** — the installed CLI must be on the forwarded `PATH` and logged in.
+  `doctor --probe-workers` verifies the stream format per machine. Under `sandboxed`, `pi` has no
+  sandbox flag and is refused at startup unless `--external-sandbox` is asserted; `auto-approve`
+  requires `AFTMAN_ACK_UNSANDBOXED=1` in the client environment.
+- **`claude`** under `sandboxed` accepts edits and denies shell prompts. A per-repository operator
+  allowlist in `~/.config/aftman/config.toml` lets specific tool patterns run:
+
+  ```toml
+  [workers.claude.allowed_tools]
+  "/home/me/project" = ["Bash(python3 -m unittest:*)", "Bash(git diff:*)"]
+  ```
+
+  Keys are matched by the repository's canonical path; entries are passed as literal
+  `--allowedTools` values only under `sandboxed`, and recorded on the run.
+- **`herdr:pane`** — run the worker as a live agent in a herdr pane instead of a hidden subprocess:
+
+  ```bash
+  aftman run --repo . --job "..." --worker herdr:pane --kind claude
+  ```
+
+  Requires `HERDR_ENV=1` (and a herdr session); `interactive` permissions are allowed here. With
+  `HERDR_ENV` unset, **no herdr process is executed**: for `pi`/`agy`/`claude` aftman falls back to
+  the ordinary subprocess backend and records why (`launch.herdr`); other kinds are refused.
+  `blocked` becomes a `worker_blocked` escalation and resumes on answer. The pane id is recorded as
+  the worker's `artifact_ref`.
+- **`generic`** — an operator-supplied argv template run in the repository with the scrubbed
+  environment (never through a shell).
+- **`simulated`** — in-process worker used by `demo` and the offline suite.
+
+## Driving a run
+
+A daemon owns runs and keeps state in `--data-dir` (default `$XDG_STATE_HOME/aftman`, or
+`~/.local/state/aftman`). The socket defaults to `$XDG_RUNTIME_DIR/aftman/aftman.sock`, else
+`~/.aftman/aftman.sock`. The first command that needs a daemon auto-starts one detached.
+
+```bash
+aftman serve [--socket PATH] [--data-dir PATH] [--bind ADDR] [--print-url]   # foreground
+aftman status                    # exit 1 when not running
+aftman stop                      # graceful shutdown (cancels live runs)
+
+aftman ls [--status ...] [--limit N]
+aftman show <run-id|prefix|--last>
+aftman watch <run-id|prefix|--last>       # TUI; plain event log when not a TTY
+aftman logs <run-id> [-f]
+aftman decisions <run-id>                 # every proposal, suppression, invariant, ensemble resolution
+aftman steer <run-id> "guidance"
+aftman cancel <run-id>
+aftman answer <run-id> <escalation-id> [--accept | --recheck | --stop | --claim-complete] [TEXT]
+aftman purge <run-id> | --all
+aftman responsibilities list | show <id>
+aftman usage [--since 7d] [--run-id ID]
+aftman doctor [--repo PATH] [--probe] [--probe-workers]
+```
+
+Escalations are first-class. `aftman run` prints the escalation id, the question, and the exact
+`aftman answer ...` command, then exits `3`. Possible answers:
+
+- `--accept` — accept the uncertainty and continue (never enables a directive);
+- `--recheck` / `--claim-complete` — ask for fresh evidence and re-assessment (claim-complete
+  satisfies no conjunct by itself);
+- `--stop` — stop the run (`Cancelled`);
+- free text (or guidance with a decision) — deliver guidance to the worker as a steer where the
+  backend supports it, or record that it was not delivered.
+
+A parked run waits indefinitely by default; pass `--escalation-timeout <SECONDS>` to end it with
+the question recorded after that long. `show`, `decisions`, and the web/TUI expose the event log
+and open escalations so "why did it do that?" is answerable without rerunning anything.
+
+## Configuration
+
+`config.toml` is read from `$XDG_CONFIG_HOME/aftman/config.toml`, else
+`~/.config/aftman/config.toml`. Tables are parsed with `deny_unknown_fields`, so a typo is an error
+rather than a silent default.
+
+```toml
+[workers]
+resume_on_retry = false            # read; --resume-on-retry turns it on for one run
+
+[workers.claude.allowed_tools]      # read; operator allowlist per canonical repo path
+# "/home/me/project" = ["Bash(python3 -m unittest:*)"]
+
+[ensemble]
+enabled = false                     # read; --ensemble turns it on for one run
+uncertainty_margin = 0.15
+confidence_floor = 0.60
+framing_tolerance = 0.15
+max_opinions_per_run = 20
+max_evidence_refreshes_per_check = 3
+opinion_timeout_seconds = 120
+per_check_cooldown_cycles = 10
+consecutive_contests_before_human = 2
+rungs = ["refresh_evidence", "reframe_same_model", "human"]
+
+[web]
+enabled = false                     # read by aftman serve; enabled by --bind too
+bind = "127.0.0.1:8787"
+auth = "loopback"                   # loopback | token | none
+allowed_repo_roots = ["/home/me/Development"]   # defaults to $HOME under loopback
+allowed_hosts = []                  # extra Host values, e.g. a tailnet hostname
+```
+
+Other sections in the design (`[jev]`, `[jev.budget]`, `[obs]`, `[runtime]`, `[herdr]`,
+`[workers.permissions]`, `[workers.pi]`, `[workers] trust_project_config`, `[ensemble.judge]`) are
+not read yet and are refused if present. Provider settings live in the environment or
+`~/.config/aftman/.env` (environment wins):
+
+| Variable | Purpose |
+| --- | --- |
+| `TYPESAFE_API_KEY` / `AFTMAN_JEV_API_KEY` | Jev credential (never forwarded to workers) |
+| `TYPESAFE_BASE_URL` | provider base URL; must be HTTPS or loopback |
+| `TYPESAFE_DEFAULT_MODEL` / `AFTMAN_JEV_MODEL` | decision model name (e.g. `jev-latest`) |
+| `AFTMAN_JEV_TIMEOUT_SECONDS`, `_MAX_RETRIES`, `_MAX_RETRY_AFTER_SECONDS` | request bounds |
+| `AFTMAN_JEV_PAIR_BUDGET_BYTES`, `_REQUEST_BUDGET_BYTES` | request budget caps |
+| `AFTMAN_DATA_DIR`, `AFTMAN_SOCKET` | daemon state directory / socket |
+| `AFTMAN_WEB_TOKEN` | bearer token for the web surface |
+| `AFTMAN_ACK_UNSANDBOXED=1` | client-side acknowledgement for `--permissions auto-approve` |
+| `HERDR_ENV`, `HERDR_PANE_ID`, `HERDR_WORKSPACE_ID`, `HERDR_TAB_ID`, `HERDR_SOCKET_PATH` | herdr session context, forwarded when present |
+
+Command evidence providers live in `$XDG_CONFIG_HOME/aftman/evidence.toml` (or
+`~/.config/aftman/evidence.toml`); they run with the same scrubbed environment and bounds as
+workers, and their output is evidence a check can select or a test summary can parse. Responsibility
+definitions can be overridden with `AFTMAN_RESPONSIBILITIES_DIR`; see
+[docs/05-responsibilities.md](docs/05-responsibilities.md).
+
+## Preflight and live validation
+
+```bash
+aftman doctor --repo /path/to/repo     # provider resolved, CLI versions/--help flags, repo observable, config valid
+aftman doctor --probe                  # one billable Jev question: reachability + latency
+aftman doctor --probe-workers          # one trivial turn per installed CLI, decoded with the real stream decoder
+```
+
+`doctor` re-derives the flag list from the argv each backend actually builds, so CLI drift is
+reported before a run; `--probe-workers` also verifies `pi --mode rpc` before `--steer` is unlocked
+on that machine. The full protocol, evidence recording steps, and pass criteria are in
+[docs/10-live-validation.md](docs/10-live-validation.md).
+
+## Web UI and remote access
+
+The web surface binds loopback by default and needs no token there. `aftman serve --bind <addr>`
+enables it; a non-loopback bind is **refused to start** unless `auth = "token"` and a token is
+configured (or generated and printed once by `serve`). `POST /v1/runs` is restricted to
+`allowed_repo_roots`.
+
+To reach it from a laptop or phone, prefer Tailscale rather than exposing a port — `tailscale serve`
+proxies to the loopback bind and terminates HTTPS with a tailnet certificate:
 
 ```bash
 aftman serve --bind 127.0.0.1:8787
@@ -90,53 +306,64 @@ auth = "loopback"
 allowed_hosts = ["<machine>.<tailnet>.ts.net"]
 ```
 
-For a bind on a real interface (`0.0.0.0`) the surface **refuses to start** without
-`auth = "token"`, because it can start agents and steer them:
+For a bind on a real interface (`0.0.0.0`) set `auth = "token"` and export
+`AFTMAN_WEB_TOKEN=$(openssl rand -hex 32)`. `tailscale funnel` (the public internet) is
+discouraged for the same reason. Cookie, `?token=` login, and Host/Origin rules are documented in
+[docs/08-security.md](docs/08-security.md) §4.
+
+## Development and tests
+
+The design is written down before the code, and `docs/` is the contract. Common commands:
 
 ```bash
-export AFTMAN_WEB_TOKEN=$(openssl rand -hex 32)
-aftman serve --bind 0.0.0.0:8787
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+env -i PATH="$PATH" HOME="$HOME" cargo test --workspace
 ```
 
-`tailscale funnel` (the public internet) is discouraged for the same reason. Details, including the
-cookie and `?token=` behaviour, are in [docs/08-security.md](docs/08-security.md) §4.
-
-- **New here?** Read the [visual explainer](explainer/index.html) first — one self-contained HTML
-  page, no build step, no network. Open the file directly, or serve it over a tailnet. It is a
-  narrative rendering of the docs below; where the two disagree, the docs win.
-- **Working on the code?** The design is written down before the code, and the docs are the
-  contract:
-
-| Doc | What it covers |
-| --- | --- |
-| [docs/01-hld.md](docs/01-hld.md) | Goals, non-goals, components, the two loops, surfaces |
-| [docs/02-lld.md](docs/02-lld.md) | Crates, traits, types, state machine, events, protocol |
-| [docs/03-jev.md](docs/03-jev.md) | The System One wire contract, budgeting, errors, usage |
-| [docs/04-workers.md](docs/04-workers.md) | `Worker` trait, pi/agy/claude/herdr backends, steering |
-| [docs/05-responsibilities.md](docs/05-responsibilities.md) | Checks, TOML definitions, routing, policy |
-| [docs/06-ensemble.md](docs/06-ensemble.md) | The ensemble / second-opinion path |
-| [docs/07-surfaces.md](docs/07-surfaces.md) | Standalone CLI, herdr, web + Tailscale surfaces |
-| [docs/08-security.md](docs/08-security.md) | Credentials, subprocess hygiene, web auth |
-| [docs/09-plan.md](docs/09-plan.md) | Milestones and work breakdown |
-
-Start with [docs/README.md](docs/README.md).
+The suite is offline: no network, no credentials, and no real agent or herdr binary is invoked.
+`SimulatedWorker`, `SimulatedModel`, recorded stream fixtures, and fake executables cover the
+runtime, daemon, CLI, web, and herdr backend. `AGENTS.md` records the repository's hard rules and
+working notes.
 
 ## Design commitments
 
 1. **Jev supervises; it never decides.** The model returns probabilities. Rust returns directives.
    Every action depends on non-semantic invariants (attempts left, has a verifier run, are finish
    thresholds jointly satisfied) that belong in deterministic policy.
-2. **One protocol, three surfaces.** A daemon owns runs and emits one event stream. The CLI, herdr,
-   and the web UI are all clients of the same protocol over different transports. herdr is never
-   required.
-3. **The supervisor key never reaches a worker.** `TYPESAFE_*` is stripped from every worker
-   subprocess environment.
+2. **One protocol, three surfaces.** A daemon owns runs and emits one event stream. The CLI, TUI,
+   web UI, and herdr are clients of the same protocol. herdr is never required, and the browser is
+   never required.
+3. **The supervisor key never reaches a worker.** `TYPESAFE_*` and `AFTMAN_*` credentials are
+   stripped from every worker and evidence subprocess environment; the one exception is the
+   daemon's own auto-start re-exec.
 4. **Bounded observation.** Aftman never dumps a repository into a model. Every field has a byte
-   cap and a byte budget shrinks the request before it is sent.
+   cap, untrusted text is sanitized, and a request budget shrinks the request before it is sent.
 5. **Append-only, replayable runs.** `events.jsonl` is the source of truth. A run can be replayed
-   offline, including every model call and every second opinion.
+   offline, including model calls, refreshes, and second opinions. Every writer appends to the
+   store before emitting to subscribers, in `seq` order.
 6. **Offline tests.** The test suite never touches the network and never invokes a real agent
-   binary. Simulated workers and a recorded decision model cover the runtime.
+   binary.
+
+## Documentation
+
+- **New here?** Read the [visual explainer](explainer/index.html) first — one self-contained HTML
+  page, no build step, no network. Open the file directly, or serve it over a tailnet. It is a
+  narrative rendering of the docs below; where the two disagree, the docs win.
+- **Working on the code?** Start with [docs/README.md](docs/README.md).
+
+| Doc | What it covers |
+| --- | --- |
+| [docs/01-hld.md](docs/01-hld.md) | Goals, non-goals, components, the two loops, surfaces |
+| [docs/02-lld.md](docs/02-lld.md) | Crates, traits, types, state machine, events, protocol, config |
+| [docs/03-jev.md](docs/03-jev.md) | The System One wire contract, budgeting, errors, usage |
+| [docs/04-workers.md](docs/04-workers.md) | `Worker` trait, pi/agy/claude/generic/herdr backends, verifier missions, steering |
+| [docs/05-responsibilities.md](docs/05-responsibilities.md) | Checks, TOML definitions, routing, policy |
+| [docs/06-ensemble.md](docs/06-ensemble.md) | The ensemble, second opinions, escalation semantics |
+| [docs/07-surfaces.md](docs/07-surfaces.md) | Standalone CLI, TUI, herdr, web UI + Tailscale |
+| [docs/08-security.md](docs/08-security.md) | Credentials, subprocess hygiene, web auth, observation security |
+| [docs/09-plan.md](docs/09-plan.md) | Milestones, status, and work breakdown |
+| [docs/10-live-validation.md](docs/10-live-validation.md) | Runbook and pass criteria for a live validation |
 
 ## Credits
 

@@ -195,7 +195,10 @@ pub async fn doctor(
         worker_line(kind, &mut problems)?;
     }
     outln!("  generic    available (needs --cmd)")?;
-    outln!("  herdr:pane not available from the command line (herdr surface, M6)")?;
+    outln!(
+        "  herdr:pane available with --kind when HERDR_ENV=1 (falls back to the subprocess \
+         backend otherwise)"
+    )?;
     outln!()?;
     outln!("decision model")?;
 

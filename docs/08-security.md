@@ -83,6 +83,7 @@ the run's own files for a canary value.
 | --- | --- |
 | coding-agent workers (`aftman-workers/subprocess.rs`) | `worker_environment()` — baseline plus the run's allowlist |
 | command evidence providers (`aftman-workers/evidence.rs`) | `worker_environment()` — the same, so a test command finds the agent's toolchain |
+| herdr CLI: pane control (`aftman-workers/herdr.rs`) and notifications | `worker_environment()` plus the run's `HERDR_*` session context (only when `HERDR_ENV=1`; otherwise no herdr process is spawned) |
 | `ps`, non-Linux orphan identification (`aftman-workers/process.rs`) | `worker_environment()` |
 | `aftman-jev/build.rs` (`rustc -vV`, at build time, no secrets exist) | build environment; not a runtime spawn |
 | **daemon auto-start** (`aftman-cli/autostart.rs`) | **inherited whole, one exception** (below) |
@@ -191,10 +192,10 @@ denied. A repository cannot grant itself commands through it.
   run visible afterwards.
   It exists because a headless agent that blocks on a prompt is useless, and pretending otherwise
   would push operators to bypass aftman instead.
-- `interactive` is allowed **only** on the herdr surface, where a `blocked` agent becomes an
-  escalation a human can answer. It is refused at startup elsewhere, with a message naming herdr:
-  by the CLI before it sends anything, and by the daemon's factory (`invalid_config`) for any other
-  client.
+- `interactive` is allowed **only** on the herdr surface (`--worker herdr:pane` with `HERDR_ENV=1`,
+  where a `blocked` agent becomes an escalation a human can answer). It is refused at startup
+  elsewhere, with a message naming herdr: by the CLI before it sends anything, and by the daemon's
+  factory (`invalid_config`) for any other client or when `herdr:pane` fell back to a subprocess.
 
 **Aftman is not a sandbox.** It does not confine the filesystem, network, or syscalls of a worker.
 The correct controls are the agent's own sandbox, a container, or a throwaway checkout, and

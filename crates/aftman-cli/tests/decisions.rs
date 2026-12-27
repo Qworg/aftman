@@ -141,6 +141,7 @@ run_when = "on_demand"
         evidence_temp_dir: temp,
         clock: Arc::new(SystemClock),
         sink: Arc::clone(&sink) as Arc<dyn aftman_daemon::EventSink>,
+        notifier: None,
         ensemble: EnsembleSettings {
             enabled: true,
             max_evidence_refreshes_per_check: 2,

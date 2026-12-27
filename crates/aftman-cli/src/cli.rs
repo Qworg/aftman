@@ -243,6 +243,11 @@ pub struct RunArgs {
     #[arg(long)]
     pub cmd: Option<String>,
 
+    /// The agent kind for `--worker herdr:pane` (for example `claude`). Required for the
+    /// herdr pane worker; refused elsewhere.
+    #[arg(long)]
+    pub kind: Option<String>,
+
     /// Permission posture: sandboxed (default), auto-approve, or interactive (refused
     /// where no human is attached to the worker, which is everywhere but herdr).
     #[arg(long, default_value = "sandboxed")]
@@ -370,6 +375,13 @@ pub const DEFAULT_FORWARD_ENV: &[&str] = &[
     "LANG",
     "LC_ALL",
     "LC_CTYPE",
+    // Herdr session context, when this shell is inside a herdr pane. Absent keys are
+    // simply not forwarded.
+    "HERDR_ENV",
+    "HERDR_PANE_ID",
+    "HERDR_WORKSPACE_ID",
+    "HERDR_TAB_ID",
+    "HERDR_SOCKET_PATH",
 ];
 
 impl RunArgs {
@@ -407,6 +419,16 @@ impl RunArgs {
                 repo.display()
             )));
         }
+        if self.worker == "herdr:pane" && self.kind.is_none() {
+            return Err(CliError::usage(
+                "--worker herdr:pane needs --kind <agent> (for example --kind claude)",
+            ));
+        }
+        if self.worker != "herdr:pane" && self.kind.is_some() {
+            return Err(CliError::usage(
+                "--kind is only used with --worker herdr:pane",
+            ));
+        }
         match self.permissions.as_str() {
             "sandboxed" => {}
             "auto-approve" => {
@@ -419,11 +441,14 @@ impl RunArgs {
                 }
             }
             "interactive" => {
-                return Err(CliError::usage(
-                    "--permissions interactive needs a human attached to the worker, and \
-                     none is attached to a job run from the command line: it is available \
-                     only on the herdr surface. Use `sandboxed` or `auto-approve`.",
-                ));
+                if self.worker != "herdr:pane" {
+                    return Err(CliError::usage(
+                        "--permissions interactive needs a human attached to the worker, and \
+                         none is attached to a job run from the command line: it is available \
+                         only on the herdr surface (--worker herdr:pane). Use `sandboxed` or \
+                         `auto-approve`.",
+                    ));
+                }
             }
             other => {
                 return Err(CliError::usage(format!(
@@ -436,6 +461,7 @@ impl RunArgs {
             job,
             worker: Some(self.worker.clone()),
             cmd: self.cmd.clone(),
+            kind: self.kind.clone(),
             permissions: Some(self.permissions.clone()),
             effort: self.effort.clone(),
             steer: self.steer,
@@ -532,6 +558,7 @@ impl DemoArgs {
             job_file: None,
             worker: "simulated".to_owned(),
             cmd: None,
+            kind: None,
             permissions: "sandboxed".to_owned(),
             effort: None,
             steer: false,
@@ -699,6 +726,34 @@ mod tests {
     }
 
     #[test]
+    fn herdr_pane_requires_kind_and_allows_interactive_client_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = args(dir.path());
+        a.worker = "herdr:pane".into();
+        a.permissions = "interactive".into();
+        let missing = a.prepare(&FakeEnv(HashSet::new())).unwrap_err();
+        assert!(missing.to_string().contains("--kind"), "{missing}");
+        a.kind = Some("claude".into());
+        let params = a.prepare(&FakeEnv(HashSet::new())).unwrap();
+        assert_eq!(params.worker.as_deref(), Some("herdr:pane"));
+        assert_eq!(params.kind.as_deref(), Some("claude"));
+        assert_eq!(params.permissions.as_deref(), Some("interactive"));
+        // --kind is refused with every other worker.
+        let mut b = args(dir.path());
+        b.kind = Some("claude".into());
+        let wrong = b.prepare(&FakeEnv(HashSet::new())).unwrap_err();
+        assert!(
+            wrong
+                .to_string()
+                .contains("only used with --worker herdr:pane")
+        );
+        // interactive remains refused off the herdr pane surface.
+        let mut c = args(dir.path());
+        c.permissions = "interactive".into();
+        assert!(c.prepare(&FakeEnv(HashSet::new())).is_err());
+    }
+
+    #[test]
     fn auto_approve_needs_the_acknowledgement_in_the_clients_environment() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = args(dir.path());
@@ -770,6 +825,7 @@ mod forwarded_env_tests {
             job_file: None,
             worker: "simulated".to_owned(),
             cmd: None,
+            kind: None,
             permissions: "sandboxed".to_owned(),
             effort: None,
             steer: false,
@@ -902,6 +958,11 @@ mod forwarded_env_tests {
                 "LANG",
                 "LC_ALL",
                 "LC_CTYPE",
+                "HERDR_ENV",
+                "HERDR_PANE_ID",
+                "HERDR_WORKSPACE_ID",
+                "HERDR_TAB_ID",
+                "HERDR_SOCKET_PATH",
             ]
         );
     }

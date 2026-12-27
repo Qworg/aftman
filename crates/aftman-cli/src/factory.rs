@@ -57,6 +57,7 @@ use aftman_daemon::protocol::{
 };
 use aftman_daemon::{BuiltRun, FactoryRuntime, RuntimeContext, RuntimeDeps, RuntimeFactory};
 use aftman_jev::{UsageEntry, UsageRecorder, UsageTotals};
+use aftman_workers::herdr::{HerdrNotifier, HerdrOptions, HerdrPaneWorker};
 use aftman_workers::{BackendOptions, PermissionMode, SimulatedWorker, SubprocessWorker};
 
 /// Environment variable naming a directory of responsibility definition overrides.
@@ -150,6 +151,9 @@ pub struct FactoryInputs {
     pub evidence_config: Option<PathBuf>,
     /// `config.toml`, for its `[ensemble]` table (`docs/06-ensemble.md` §12).
     pub config_file: Option<PathBuf>,
+    /// The `HERDR_*` environment captured for the optional herdr surface (M6). Empty
+    /// outside a herdr-managed shell; never recorded.
+    pub herdr_env: BTreeMap<String, String>,
 }
 
 impl FactoryInputs {
@@ -185,6 +189,7 @@ impl FactoryInputs {
                 .as_ref()
                 .map(|dir| dir.join("aftman/evidence.toml")),
             config_file: config_home.map(|dir| dir.join("aftman/config.toml")),
+            herdr_env: herdr_env_from_process(),
         }
     }
 
@@ -196,6 +201,18 @@ impl FactoryInputs {
         self.env_file
             .as_ref()
             .map(|path| aftman_jev::load_env_file(path))
+    }
+
+    /// The herdr context for one run: daemon-captured `HERDR_*` plus any the client
+    /// forwarded (the latter wins, because it describes the shell the operator is in).
+    fn herdr_context(&self, params: &RunStartParams) -> BTreeMap<String, String> {
+        let mut context = self.herdr_env.clone();
+        for (name, value) in &params.env {
+            if name.starts_with("HERDR_") {
+                context.insert(name.clone(), value.clone());
+            }
+        }
+        context
     }
 
     /// The provider settings as resolved from these inputs (holds the key: never print).
@@ -213,6 +230,22 @@ impl FactoryInputs {
     pub fn provider_view(&self) -> Result<aftman_jev::SettingsView, aftman_jev::SettingsError> {
         aftman_jev::describe(&self.lookup(), self.env_file_map().as_ref())
     }
+}
+
+fn herdr_env_from_process() -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for (key, value) in std::env::vars_os() {
+        let Some(key) = key.to_str() else {
+            continue;
+        };
+        if !key.starts_with("HERDR_") || key.len() > 128 || map.len() >= 32 {
+            continue;
+        }
+        if let Some(value) = value.to_str() {
+            map.insert(key.to_owned(), value.to_owned());
+        }
+    }
+    map
 }
 
 /// Which process this factory serves; it changes what an error tells the user to do.
@@ -330,7 +363,43 @@ impl CliFactory {
         // `--resume-on-retry` turns it on for this run; it never turns off the file's setting.
         config.resume_on_retry |= worker_settings.resume_on_retry;
         config.resume_on_retry |= params.resume_on_retry;
-        let mut options = backend_options(params, self.human_available)?;
+        let herdr_context = self.inputs.herdr_context(params);
+        let mut herdr_pane_kind = None;
+        let mut herdr_fallback = None;
+        if config.worker != WorkerKind::HerdrPane && params.kind.is_some() {
+            return Err(config_error("--kind is only used with --worker herdr:pane"));
+        }
+        if config.worker == WorkerKind::HerdrPane {
+            let kind = params
+                .kind
+                .clone()
+                .filter(|k| !k.trim().is_empty())
+                .ok_or_else(|| {
+                    config_error(
+                        "--worker herdr:pane needs --kind <agent> (for example --kind claude)",
+                    )
+                })?;
+            if HerdrPaneWorker::herdr_enabled(&herdr_context) {
+                herdr_pane_kind = Some(kind);
+            } else {
+                // HERDR_ENV is not 1: no herdr process is executed. Fall back cleanly to
+                // the ordinary subprocess backend for the underlying agent kind.
+                let fallback = match kind.as_str() {
+                    "pi" => WorkerKind::Pi,
+                    "agy" => WorkerKind::Agy,
+                    "claude" => WorkerKind::Claude,
+                    other => {
+                        return Err(config_error(format!(
+                            "with HERDR_ENV unset, --worker herdr:pane falls back to a                              subprocess backend, but `{other}` has none in aftman; set                              HERDR_ENV=1 to drive it in a herdr pane"
+                        )));
+                    }
+                };
+                config.worker = fallback;
+                herdr_fallback = Some(kind);
+            }
+        }
+        let human_available = self.human_available || herdr_pane_kind.is_some();
+        let mut options = backend_options(params, human_available)?;
         if config.worker == WorkerKind::Claude {
             options.allowed_tools = claude_allowed_tools(&worker_settings, &params.repo);
         }
@@ -369,7 +438,26 @@ impl CliFactory {
                 format!("{} ({})", entry.cli_version, entry.cli_path.display()),
             );
         }
-        let worker = build_worker(&config, &options, &self.data_dir)?;
+        let worker: Arc<dyn Worker> = if let Some(kind) = &herdr_pane_kind {
+            Arc::new(HerdrPaneWorker::new(HerdrOptions::new(
+                kind.clone(),
+                herdr_context.clone(),
+            )))
+        } else {
+            build_worker(&config, &options, &self.data_dir)?
+        };
+        if let Some(kind) = &herdr_pane_kind {
+            launch.insert("herdr".to_owned(), "pane".to_owned());
+            launch.insert("herdr_kind".to_owned(), kind.clone());
+        }
+        if let Some(kind) = &herdr_fallback {
+            launch.insert(
+                "herdr".to_owned(),
+                "fallback: HERDR_ENV is not 1".to_owned(),
+            );
+            launch.insert("herdr_kind".to_owned(), kind.clone());
+            launch.insert("worker_requested".to_owned(), "herdr:pane".to_owned());
+        }
         launch.insert(
             "permissions".to_owned(),
             params
@@ -461,6 +549,7 @@ impl CliFactory {
             evidence_temp_dir,
             clock: context.clock,
             sink: context.sink,
+            notifier: Some(Arc::new(HerdrNotifier::new(herdr_context))),
             ensemble,
             steering_grace: std::time::Duration::from_secs(30),
             launch,
@@ -640,12 +729,9 @@ pub fn resolve_worker(name: &str) -> Result<WorkerKind, ProtocolError> {
         "agy" => Ok(WorkerKind::Agy),
         "claude" => Ok(WorkerKind::Claude),
         "generic" => Ok(WorkerKind::Generic),
-        "herdr:pane" => Err(config_error(
-            "`herdr:pane` is driven by the herdr surface (milestone M6), not by a \
-             command line. Use --worker pi, agy, claude, or generic for now.",
-        )),
+        "herdr:pane" => Ok(WorkerKind::HerdrPane),
         other => Err(config_error(format!(
-            "unknown worker `{other}` (try: simulated, pi, agy, claude, generic)"
+            "unknown worker `{other}` (try: simulated, pi, agy, claude, generic, herdr:pane)"
         ))),
     }
 }
@@ -1118,6 +1204,69 @@ mod tests {
         assert_eq!(launch["external_sandbox"], "true");
         assert_eq!(launch["steering"], "available");
         assert_eq!(launch["supervisor"], "simulated");
+    }
+
+    #[tokio::test]
+    async fn herdr_pane_falls_back_without_env_and_uses_the_pane_worker_with_it() {
+        let (dir, factory) = factory();
+        let mut p = params(dir.path());
+        p.worker = Some("herdr:pane".into());
+        assert_eq!(
+            code(&factory, &p).await,
+            Some(ErrorCode::InvalidConfig),
+            "kind is required"
+        );
+        p.kind = Some("claude".into());
+        let prepared = factory.prepare(&p, context()).await.unwrap();
+        assert_eq!(
+            prepared.built.runtime.config().worker,
+            WorkerKind::Claude,
+            "HERDR_ENV unset falls back to the subprocess backend"
+        );
+        assert_eq!(
+            launch_value(&prepared, "herdr").as_deref(),
+            Some("fallback: HERDR_ENV is not 1")
+        );
+        assert_eq!(
+            launch_value(&prepared, "worker_requested").as_deref(),
+            Some("herdr:pane")
+        );
+
+        // interactive needs a human, so it is refused when herdr fell back.
+        p.permissions = Some("interactive".into());
+        assert_eq!(code(&factory, &p).await, Some(ErrorCode::InvalidConfig));
+
+        // With HERDR_ENV=1 the pane backend is built and interactive is allowed.
+        let mut inputs = FactoryInputs::empty();
+        inputs
+            .herdr_env
+            .insert("HERDR_ENV".to_owned(), "1".to_owned());
+        let (dir2, factory2) = factory_with(inputs, Mode::Embedded);
+        let mut p = params(dir2.path());
+        p.worker = Some("herdr:pane".into());
+        p.kind = Some("claude".into());
+        p.permissions = Some("interactive".into());
+        let prepared = factory2.prepare(&p, context()).await.unwrap();
+        assert_eq!(
+            prepared.built.runtime.config().worker,
+            WorkerKind::HerdrPane
+        );
+        assert_eq!(
+            launch_value(&prepared, "worker").as_deref(),
+            Some("herdr:pane")
+        );
+        assert_eq!(launch_value(&prepared, "herdr").as_deref(), Some("pane"));
+        assert_eq!(
+            launch_value(&prepared, "herdr_kind").as_deref(),
+            Some("claude")
+        );
+
+        // A kind with no subprocess backend cannot fall back cleanly.
+        let (dir3, factory3) = factory_with(FactoryInputs::empty(), Mode::Embedded);
+        let mut p = params(dir3.path());
+        p.worker = Some("herdr:pane".into());
+        p.kind = Some("codex".into());
+        assert_eq!(code(&factory3, &p).await, Some(ErrorCode::InvalidConfig));
     }
 
     #[tokio::test]

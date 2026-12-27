@@ -254,6 +254,10 @@ pub struct RunStartParams {
     pub worker: Option<String>,
     #[serde(default)]
     pub cmd: Option<String>,
+    /// The underlying agent kind for `--worker herdr:pane` (for example `claude`).
+    /// Sent only when set, for the same reason as the other newer fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     #[serde(default)]
     pub permissions: Option<String>,
     #[serde(default)]
@@ -305,6 +309,7 @@ impl RunStartParams {
             job: job.into(),
             worker: None,
             cmd: None,
+            kind: None,
             permissions: None,
             effort: None,
             steer: false,
@@ -762,6 +767,20 @@ impl Request {
                 if p.job.trim().is_empty() {
                     return Err(ProtocolError::invalid("job must not be empty"));
                 }
+                if let Some(kind) = &p.kind {
+                    let ok = !kind.is_empty()
+                        && kind.len() <= 32
+                        && kind
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                        && kind.as_bytes()[0].is_ascii_lowercase();
+                    if !ok {
+                        return Err(ProtocolError::invalid(format!(
+                            "kind `{kind}` must be 1-32 lowercase letters, digits or `-`, \
+                             starting with a letter"
+                        )));
+                    }
+                }
                 let repo = p.repo.to_str().ok_or_else(|| {
                     ProtocolError::new(ErrorCode::InvalidRepo, "repo path is not valid UTF-8")
                 })?;
@@ -1189,16 +1208,18 @@ mod tests {
             .keys()
             .map(String::as_str)
             .collect();
-        for newer in ["resume_on_retry", "env"] {
+        for newer in ["resume_on_retry", "env", "kind"] {
             assert!(!keys.contains(&newer), "{newer} sent unused: {plain}");
         }
         let used = serde_json::to_value(RunStartParams {
             resume_on_retry: true,
             env: [("PATH".to_owned(), "/bin".to_owned())].into(),
+            kind: Some("claude".to_owned()),
             ..RunStartParams::new("/r", "do it")
         })?;
         assert_eq!(used["resume_on_retry"], true);
         assert_eq!(used["env"]["PATH"], "/bin");
+        assert_eq!(used["kind"], "claude");
         // And an absent key is the default on the way in.
         let back: RunStartParams = serde_json::from_value(plain)?;
         assert!(!back.resume_on_retry);

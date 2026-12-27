@@ -16,7 +16,7 @@ agent appear. Every milestone ends with the full offline suite green.
 | M3 — daemon, protocol, CLI, TUI | **complete** | `cdb5b0c`, `eab59ac`, `d673a67`, `76810fe`, `160ebdc`, `d74327f`, `1169b5c` |
 | M4 — web UI | **complete** | `826e737`, `55233b3`, `36c8742`, `fc38d02`, `8ff5ede`, `425e4a8`, `82e9c50` |
 | M5 — ensemble S1 and S2 | **complete** | `82e9c50..eed1bb5` (branch `m5-ensemble`) |
-| M6 — herdr | not started | — |
+| M6 — herdr | **complete** | see M6 below |
 | M7 — ensemble S3 and S4 | not started | — |
 | M8 — backend hardening and verifier missions | in progress: in-process repository observation, its denial-of-service bound, and the observation-note invariant | — |
 
@@ -540,6 +540,16 @@ unless named otherwise) that fails before its fix:
   (`evidence_provider_unseen`, docs/05-responsibilities.md §3). `6a5a82e`.
 
 ## M6 — herdr
+
+**Status: complete.** `aftman run --worker herdr:pane --kind claude` runs the agent in a sibling
+pane, steers it (`agent prompt`), escalates `blocked` as `worker_blocked` and resumes on answer,
+records the pane id as `artifact_ref`, and falls back cleanly to the subprocess backend with
+`launch.herdr` when `HERDR_ENV` is not `1`; with it unset no herdr process is spawned. Level 1
+notifications (`notification show` on escalation and terminal transitions, rate-limited per
+event/run) are wired from the runtime through an injected notifier. `[herdr] enabled` config is
+still design/refused, so Level 1 is active whenever `HERDR_ENV=1`. Offline tests use a fake
+`herdr` executable and a herdr-shaped blocked worker; the live smoke test against a real herdr
+session remains gated/manual (never run by the offline suite).
 
 *Deliverable:* `aftman run --worker herdr:pane --kind claude` runs a worker in a pane, steers it,
 and escalates a `blocked` agent.

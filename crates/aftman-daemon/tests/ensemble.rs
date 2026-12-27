@@ -270,6 +270,7 @@ impl Fixture {
             evidence_temp_dir: temp,
             clock: Arc::new(SystemClock),
             sink: Arc::clone(&self.sink) as Arc<dyn aftman_daemon::EventSink>,
+            notifier: None,
             ensemble: settings,
             steering_grace: Duration::from_secs(30),
             launch: Default::default(),
@@ -5509,5 +5510,92 @@ async fn a_retry_that_supersedes_a_verifier_does_not_start_over_its_edit() -> Te
         raised.last().map(|e| e.payload["verifier_edit"].clone()),
         Some(serde_json::json!(true))
     );
+    Ok(())
+}
+
+// ---- M6: herdr pane blocked escalation ----------------------------------------
+
+/// A herdr-shaped worker that publishes its pane id, signals `blocked` once, then waits
+/// until released (the human answering in the pane or through `aftman answer`).
+struct BlockedPaneWorker {
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl Worker for BlockedPaneWorker {
+    fn kind(&self) -> WorkerKind {
+        WorkerKind::HerdrPane
+    }
+
+    fn supports_steering(&self) -> bool {
+        true
+    }
+
+    async fn run(
+        &self,
+        _ctx: aftman_core::worker::WorkerCtx,
+        sink: aftman_core::worker::WorkerEventSink,
+    ) -> Result<aftman_core::worker::WorkerOutcome, aftman_core::worker::WorkerError> {
+        sink.artifact("w1:p9");
+        sink.blocked();
+        self.release.notified().await;
+        sink.activity();
+        Ok(aftman_core::worker::WorkerOutcome::Completed)
+    }
+
+    async fn steer(
+        &self,
+        _message: &str,
+    ) -> Result<aftman_core::worker::SteerOutcome, aftman_core::worker::WorkerError> {
+        Ok(aftman_core::worker::SteerOutcome::Delivered)
+    }
+
+    async fn terminate(
+        &self,
+        _reason: aftman_core::worker::TerminateReason,
+    ) -> Result<(), aftman_core::worker::WorkerError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_blocked_herdr_worker_raises_escalation_and_resumes_on_answer() -> TestResult {
+    let fx = Fixture::new(DefinitionSet::bundled()?, EvidencePlan::default())?;
+    let release = Arc::new(tokio::sync::Notify::new());
+    let rt = fx.runtime(
+        config(|_| {}),
+        settings(|s| s.enabled = false),
+        Arc::new(R2Model::finish_ready()),
+        Arc::new(BlockedPaneWorker {
+            release: Arc::clone(&release),
+        }),
+    );
+    let mut run = RunGuard::launch(&fx, rt).await?;
+    let id = escalation(&fx, 1).await?;
+    let raised = fx.of_kind(EventKind::EscalationRaised);
+    let first = raised.first().ok_or("escalation event")?;
+    assert_eq!(first.payload["kind"], "worker_blocked");
+    assert!(
+        first.payload["reason"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("worker_blocked")),
+        "{:?}",
+        first.payload
+    );
+
+    // The pane id reached the run state's worker record as artifact_ref. The artifact
+    // signal and the blocked signal arrive together; the blocked escalation snapshots
+    // after processing both.
+    let run_id = first.run_id;
+    let state = fx.store.load(run_id).await?;
+    assert_eq!(
+        state.workers.last().and_then(|w| w.artifact_ref.as_deref()),
+        Some("w1:p9")
+    );
+
+    run.answer(id, HumanDecision::Accept).await?;
+    release.notify_one();
+    let outcome = run.join().await?;
+    assert_eq!(outcome.status, FactoryStatus::Finished);
     Ok(())
 }

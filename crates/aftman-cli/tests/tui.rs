@@ -180,6 +180,7 @@ impl RuntimeFactory for TestFactory {
             evidence_temp_dir: self.scratch.clone(),
             clock: context.clock,
             sink: context.sink,
+            notifier: None,
             ensemble: Default::default(),
             steering_grace: Duration::from_secs(30),
             launch: [

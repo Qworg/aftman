@@ -207,6 +207,7 @@ impl RuntimeFactory for Factory {
             evidence_temp_dir: self.scratch.join("evidence"),
             clock: Arc::new(SystemClock),
             sink: Arc::clone(&context.sink),
+            notifier: None,
             ensemble: Default::default(),
             steering_grace: Duration::from_secs(5),
             launch: Default::default(),

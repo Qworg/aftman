@@ -1670,7 +1670,12 @@ impl RunManager {
                 }
                 // Supervisors notice the abort and record the failure.
                 let settle = async { while tasks.join_next().await.is_some() {} };
-                let patience = ABORT_SETTLE.min(self.config.shutdown_grace);
+                // The shutdown grace can be very short (a CLI `stop` during a busy
+                // machine, or a test), but the *settle* after aborting is separate time
+                // for a supervisor to write its failure; flooring it at 2 s keeps that
+                // recording from turning into "could not be stopped" under load.
+                let patience =
+                    ABORT_SETTLE.min(self.config.shutdown_grace.max(Duration::from_secs(2)));
                 let _ = tokio::time::timeout(patience, settle).await;
                 break;
             }

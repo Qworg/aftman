@@ -194,7 +194,7 @@ aftman run --repo . --job "..." --worker agy  --model <m> --effort high
 aftman run --repo . --job "..." --worker claude
 aftman run --repo . --job "..." --worker generic --cmd 'mytool --prompt {mission_file}'
 aftman run --repo . --job "..." --worker claude --resume-on-retry   # a retry continues the session
-aftman run --repo . --job "..." --worker herdr:pane --kind claude   # not built: herdr surface, M6
+aftman run --repo . --job "..." --worker herdr:pane --kind claude
 
 # Watch one run live (TUI dashboard)
 aftman watch <run-id>
@@ -585,13 +585,14 @@ keeps running if the pane is closed. The daemon does not care where its client l
 
 ### Level 1 — detection, notifications, labels
 
-When `HERDR_ENV=1` (and `herdr.enabled = auto`):
+When `HERDR_ENV=1` (the `[herdr] enabled` config table is still design and refused, so Level 1 is
+active whenever the env says this process is in herdr):
 
 | Event | herdr action |
 | --- | --- |
 | Escalation raised | `herdr notification show` |
 | Run finished / failed | `herdr notification show` |
-| A pane aftman created is working on run `<id>` | `herdr pane report-metadata --source aftman <pane-id> --title "aftman: <run-id>"` |
+| A pane aftman created is working on run `<id>` | `herdr pane report-metadata --source aftman <pane-id> --title "aftman: <run-id>"` (the runtime records `artifact_ref`; metadata reporting is not called automatically) |
 
 Rules the integration follows, taken from herdr's own agent contract:
 
@@ -606,7 +607,10 @@ Rules the integration follows, taken from herdr's own agent contract:
 
 This runs the *worker* as a herdr agent in a sibling pane instead of a hidden subprocess. It is the
 only backend that is both steerable **and** human-visible, and it works with any agent herdr
-recognizes — not just `pi`/`agy`/`claude`.
+recognizes — not just `pi`/`agy`/`claude`. It requires `--kind <agent>` and `HERDR_ENV=1`. With
+`HERDR_ENV` unset, no herdr process is executed: `pi`/`agy`/`claude` fall back cleanly to their
+subprocess backend with `launch.herdr = "fallback: HERDR_ENV is not 1"`, and any other kind is
+refused at startup.
 
 ```bash
 aftman run --repo . --job "..." --worker herdr:pane --kind claude
@@ -638,12 +642,15 @@ Non-negotiable mapping rules:
 
 - `unknown` never means done, and `done` alone never means a run is finished — only Jev plus policy
   finishes a run;
-- `blocked` is never `stuck`;
+- `blocked` is never `stuck`: it raises an `EscalationRaised` of kind `worker_blocked` and the run
+  resumes when that escalation is answered;
 - `idle`/`done` are *lifecycle* states, and the run's outcome comes from the assessment, exactly as
   with a subprocess backend.
 
-The pane id and agent name are recorded on the worker as `artifact_ref`, so the CLI and web UI can
-deep-link to the pane.
+The pane id is recorded on the worker as `artifact_ref` (via `WorkerSignal::Artifact`) so the CLI
+and web UI can deep-link to the pane; the worker's generated herdr agent name is
+`aftman-<worker-id-prefix>`. `terminate()` sends `ctrl+c` then `esc` to the agent and never closes
+a pane aftman did not create; a pane created by a failed `agent start` is cleaned up.
 
 ### Level 3 — a herdr integration entry (future)
 

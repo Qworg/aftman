@@ -22,6 +22,7 @@
 
 pub mod backends;
 pub mod evidence;
+pub mod herdr;
 pub mod output;
 pub mod process;
 pub mod rpc;

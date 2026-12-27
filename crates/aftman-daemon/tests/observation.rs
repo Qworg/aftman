@@ -480,6 +480,7 @@ fn real_runtime(dir: &Path, store: Arc<dyn RunStore>, model: Arc<DialModel>) -> 
         evidence_temp_dir: temp,
         clock: Arc::new(SystemClock),
         sink: Arc::new(NullSink),
+        notifier: None,
         ensemble: Default::default(),
         steering_grace: Duration::from_secs(30),
         launch: Default::default(),

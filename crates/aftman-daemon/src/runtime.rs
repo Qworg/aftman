@@ -40,6 +40,7 @@ use aftman_core::ids::{AssessmentSeq, CheckKey, EscalationId, EventSeq, RunId, W
 use aftman_core::job::{FactoryStatus, Job, RunConfig, TaskKind, WorkerKind, WorkerStatus};
 use aftman_core::log::BoundedLog;
 use aftman_core::model::{DecisionModel, Purpose, Question};
+use aftman_core::notify::{RunNotification, RunNotifier};
 use aftman_core::observation::{AssessedStates, EventSummary, Observation};
 use aftman_core::responsibility::ResponsibilityRegistry;
 use aftman_core::routing;
@@ -71,6 +72,9 @@ pub struct RuntimeDeps {
     pub evidence_temp_dir: PathBuf,
     pub clock: Arc<dyn Clock>,
     pub sink: Arc<dyn EventSink>,
+    /// Optional surface notifier for escalations and terminal transitions
+    /// (`docs/07-surfaces.md` §5). `None` in tests and when no surface wants one.
+    pub notifier: Option<Arc<dyn RunNotifier>>,
     /// The `[ensemble]` settings, already validated (`EnsembleSettings::validate`). Off
     /// by default, which restores plain threshold behaviour exactly; `uncertainty_margin`
     /// is the band every check is resolved against. See `docs/06-ensemble.md` §12.
@@ -844,6 +848,9 @@ impl FactoryRuntime {
             // idle interval. Messages queued mid-cycle (`Loop::pending_control`) come
             // first.
             self.drain_control(state, &job, ls, &mut control).await?;
+            if self.drain_worker_signals(state, ls).await? {
+                continue;
+            }
 
             if let Some(finish) = self.terminal_status(
                 state,
@@ -890,23 +897,21 @@ impl FactoryRuntime {
             // which a real model call easily does — `idle_due` is true every
             // iteration, the wait branch is never reached, and the completion is
             // never seen. The run then supervises a worker that no longer exists.
-            if let Some(handle) = ls.worker.as_mut() {
-                if handle.outcome.is_none() {
-                    match handle.done.try_recv() {
-                        Ok(outcome) => handle.outcome = Some(outcome?),
-                        // The task ended without reporting (it panicked). Record a
-                        // failure rather than supervising a worker that is gone.
-                        Err(mpsc::error::TryRecvError::Disconnected) => {
-                            handle.outcome = Some(lost_worker_outcome());
-                        }
-                        Err(mpsc::error::TryRecvError::Empty) => {}
+            if let Some(handle) = ls.worker.as_mut()
+                && handle.outcome.is_none()
+            {
+                match handle.done.try_recv() {
+                    Ok(outcome) => handle.outcome = Some(outcome?),
+                    // The task ended without reporting (it panicked). Record a
+                    // failure rather than supervising a worker that is gone.
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        handle.outcome = Some(lost_worker_outcome());
                     }
+                    Err(mpsc::error::TryRecvError::Empty) => {}
                 }
-                while handle.signals.try_recv().is_ok() {
-                    ls.activity_pending = true;
-                    ls.next_assessment_at =
-                        self.instant() + self.deps.config.min_assessment_interval;
-                }
+            }
+            if self.drain_worker_signals(state, ls).await? {
+                continue;
             }
 
             // ---- waiting for a human ------------------------------------------
@@ -934,6 +939,7 @@ impl FactoryRuntime {
                 tokio::pin!(wake);
                 // `Some(None)` is a closed channel, `Some(Some(_))` a message.
                 let mut message: Option<Option<ControlMessage>> = None;
+                let mut worker_signal: Option<WorkerSignal> = None;
                 match ls.worker.as_mut() {
                     Some(handle) => {
                         tokio::select! {
@@ -945,9 +951,8 @@ impl FactoryRuntime {
                                     None => lost_worker_outcome(),
                                 });
                             }
-                            Some(_signal) = handle.signals.recv() => {
-                                ls.activity_pending = true;
-                                ls.next_assessment_at = self.instant() + self.deps.config.min_assessment_interval;
+                            Some(signal) = handle.signals.recv() => {
+                                worker_signal = Some(signal);
                             }
                             () = &mut wake => {}
                         }
@@ -959,6 +964,11 @@ impl FactoryRuntime {
                             () = &mut wake => {}
                         }
                     }
+                }
+                if let Some(signal) = worker_signal
+                    && self.handle_worker_signal(state, ls, signal).await?
+                {
+                    continue;
                 }
                 match message {
                     Some(Some(message)) => {
@@ -1576,6 +1586,7 @@ impl FactoryRuntime {
         enum Wake {
             Control(Option<ControlMessage>),
             Done(Option<Result<WorkerOutcome, WorkerError>>),
+            Signal(WorkerSignal),
             Other,
         }
         let wake = match ls.worker.as_mut() {
@@ -1584,7 +1595,7 @@ impl FactoryRuntime {
                     biased;
                     message = recv_control(control) => Wake::Control(message),
                     done = handle.done.recv() => Wake::Done(done),
-                    Some(_signal) = handle.signals.recv() => Wake::Other,
+                    Some(signal) = handle.signals.recv() => Wake::Signal(signal),
                     () = &mut timer => Wake::Other,
                 }
             }
@@ -1612,6 +1623,10 @@ impl FactoryRuntime {
                         None => lost_worker_outcome(),
                     });
                 }
+                Ok(())
+            }
+            Wake::Signal(signal) => {
+                self.handle_worker_signal(state, ls, signal).await?;
                 Ok(())
             }
             Wake::Other => Ok(()),
@@ -2375,6 +2390,10 @@ impl FactoryRuntime {
         // so. A follower that ends on the status would otherwise never deliver `RUN_FINISHED`.
         self.deps.store.snapshot(state).await?;
         self.deps.sink.emit(&event);
+        self.notify(RunNotification::Terminal {
+            run_id: state.header.id,
+            status: state.status,
+        });
         Ok(())
     }
 
@@ -2448,6 +2467,135 @@ impl FactoryRuntime {
         if let Some(record) = state.workers.iter_mut().find(|w| w.id == handle.id) {
             record.output = snapshot;
             record.activity = activity;
+        }
+    }
+
+    /// Send a surface notification, if one is configured.
+    fn notify(&self, event: RunNotification) {
+        if let Some(notifier) = &self.deps.notifier {
+            notifier.notify(event);
+        }
+    }
+
+    fn notify_escalation(&self, run_id: RunId, kind: EscalationKind, ask: &str) {
+        let title = match kind {
+            EscalationKind::WorkerBlocked => "aftman: a worker needs an answer".to_owned(),
+            _ => "aftman needs you".to_owned(),
+        };
+        let body = format!(
+            "run {}: {}",
+            run_id.to_string().chars().take(8).collect::<String>(),
+            truncate_chars(ask, 400)
+        );
+        self.notify(RunNotification::Escalation {
+            run_id,
+            kind,
+            title,
+            body,
+        });
+    }
+
+    /// Handle one signal from the worker task. Returns `true` when the signal moved the
+    /// run to `NeedsHuman`, so the caller leaves the current cycle for the wait state.
+    async fn handle_worker_signal(
+        &self,
+        state: &mut RunState,
+        ls: &mut Loop,
+        signal: WorkerSignal,
+    ) -> Result<bool, RuntimeError> {
+        match signal {
+            WorkerSignal::Activity | WorkerSignal::Finished => {
+                ls.activity_pending = true;
+                ls.next_assessment_at = self.instant() + self.deps.config.min_assessment_interval;
+                Ok(false)
+            }
+            WorkerSignal::Artifact(reference) => {
+                let bounded: String = aftman_core::ansi::strip_terminal_noise(&reference)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(128)
+                    .collect();
+                if let Some(record) = state
+                    .workers
+                    .iter_mut()
+                    .rev()
+                    .find(|w| w.status.is_running())
+                {
+                    record.artifact_ref = Some(bounded);
+                    self.snapshot(state).await?;
+                }
+                Ok(false)
+            }
+            WorkerSignal::Blocked => {
+                if state.status == FactoryStatus::NeedsHuman
+                    || state
+                        .escalations
+                        .iter()
+                        .any(|e| e.kind == EscalationKind::WorkerBlocked && e.answered.is_none())
+                {
+                    return Ok(false);
+                }
+                let escalation_id = EscalationId::new();
+                let ask = "The worker is waiting at an approval prompt in its herdr pane. Answer \
+                           the prompt in the pane, then reply to continue (or Stop)."
+                    .to_owned();
+                state.escalations.push(Escalation {
+                    id: escalation_id,
+                    kind: EscalationKind::WorkerBlocked,
+                    raised_at: self.now(),
+                    check: None,
+                    ensemble_checks: Vec::new(),
+                    opinion_topup: 0,
+                    refresh_topup: Vec::new(),
+                    held_stop: None,
+                    verifier_retry: false,
+                    verifier_edit: false,
+                    ask: ask.clone(),
+                    jev_p: None,
+                    opinions: Vec::new(),
+                    answered: None,
+                });
+                self.emit(
+                    state,
+                    EventKind::EscalationRaised,
+                    json!({
+                        "escalation_id": escalation_id.to_string(),
+                        "kind": EscalationKind::WorkerBlocked,
+                        "reason": "worker_blocked: the agent is waiting at an approval prompt",
+                        "ask": ask,
+                    }),
+                )
+                .await?;
+                self.transition(state, FactoryStatus::NeedsHuman).await?;
+                self.notify_escalation(state.header.id, EscalationKind::WorkerBlocked, &ask);
+                self.snapshot(state).await?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Drain signals already queued by the worker. Returns `true` if the run was moved to
+    /// `NeedsHuman` (caller should re-enter the loop rather than run a cycle).
+    async fn drain_worker_signals(
+        &self,
+        state: &mut RunState,
+        ls: &mut Loop,
+    ) -> Result<bool, RuntimeError> {
+        loop {
+            let signal = {
+                let Some(handle) = ls.worker.as_mut() else {
+                    return Ok(false);
+                };
+                match handle.signals.try_recv() {
+                    Ok(signal) => signal,
+                    Err(_) => return Ok(false),
+                }
+            };
+            if self.handle_worker_signal(state, ls, signal).await? {
+                return Ok(true);
+            }
         }
     }
 
@@ -3258,6 +3406,7 @@ impl FactoryRuntime {
                 self.emit(state, EventKind::EscalationRaised, payload)
                     .await?;
                 self.transition(state, FactoryStatus::NeedsHuman).await?;
+                self.notify_escalation(state.header.id, kind, &ask);
                 Ok(worker)
             }
         }

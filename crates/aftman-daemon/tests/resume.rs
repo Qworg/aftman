@@ -292,6 +292,7 @@ async fn retried_with(
             start: tokio::time::Instant::now(),
         }),
         sink: Arc::clone(&sink) as Arc<dyn aftman_daemon::EventSink>,
+        notifier: None,
         ensemble: Default::default(),
         steering_grace: Duration::from_secs(30),
         launch: Default::default(),

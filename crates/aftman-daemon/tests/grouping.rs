@@ -258,6 +258,7 @@ impl Fixture {
             evidence_temp_dir: temp,
             clock: Arc::new(SystemClock),
             sink: Arc::clone(&self.sink) as Arc<dyn aftman_daemon::EventSink>,
+            notifier: None,
             ensemble: settings,
             steering_grace: Duration::from_secs(30),
             launch: Default::default(),

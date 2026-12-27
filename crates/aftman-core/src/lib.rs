@@ -34,6 +34,7 @@ pub mod evidence;
 pub mod ids;
 pub mod log;
 pub mod model;
+pub mod notify;
 pub mod observation;
 pub mod policy;
 pub mod responsibility;
@@ -71,6 +72,7 @@ pub use job::{
 };
 pub use log::{BoundedLog, Stream};
 pub use model::{Budget, DecisionModel, ModelAnswers, ModelInfo, Purpose, Question, Usage};
+pub use notify::{RunNotification, RunNotifier};
 pub use observation::{
     Counters, EventSummary, GitEvidence, Observation, PriorDecision, RepoInstructions, TestResult,
     TestSource, TestStatus, UntrackedExcerpt, WorkerSummary,

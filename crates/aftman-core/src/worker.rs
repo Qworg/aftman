@@ -241,6 +241,12 @@ pub enum WorkerSignal {
     Activity,
     /// The worker finished. The outcome is also recorded on the worker record.
     Finished,
+    /// A surface-visible handle became known (for example a herdr pane id), for the
+    /// worker record's `artifact_ref`.
+    Artifact(String),
+    /// The worker is waiting at an approval prompt. The runtime turns this into a
+    /// `WorkerBlocked` escalation rather than treating the agent as stuck.
+    Blocked,
 }
 
 /// The channel a worker uses to tell the runtime something happened.
@@ -265,6 +271,16 @@ impl WorkerEventSink {
     /// Signal that the worker finished.
     pub fn finished(&self) {
         let _ = self.tx.send(WorkerSignal::Finished);
+    }
+
+    /// Publish the surface-visible handle for this worker (for example its herdr pane id).
+    pub fn artifact(&self, reference: impl Into<String>) {
+        let _ = self.tx.send(WorkerSignal::Artifact(reference.into()));
+    }
+
+    /// Signal that the worker is waiting at an approval prompt.
+    pub fn blocked(&self) {
+        let _ = self.tx.send(WorkerSignal::Blocked);
     }
 }
 

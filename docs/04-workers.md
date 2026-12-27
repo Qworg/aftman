@@ -27,7 +27,7 @@ pub trait Worker: Send + Sync {
 | `agy` | `--worker agy` | `agy --print="…" --output-format stream-json` | No | `--sandbox` | agy 1.4.2; agy 1.5.25 (failed runs, `--conversation` resume) |
 | `claude` | `--worker claude` | `claude -p --output-format stream-json` | No (resume only) | `--permission-mode` / `--permission-prompts` | claude 2.1.299; claude 2.1.340 (a failed run, `--resume`) |
 | `generic` | `--worker generic --cmd …` | operator-supplied argv template | No | operator's responsibility | — |
-| `herdr-pane` | `--worker herdr:pane` | drives a herdr pane + recognized agent | **Yes** (`agent prompt`) | inherits the pane's agent | herdr 0.8.2 |
+| `herdr-pane` | `--worker herdr:pane --kind <agent>` | drives a herdr pane + recognized agent | **Yes** (`agent prompt`) | inherits the pane's agent; `interactive` allowed here | herdr 0.8.2 |
 | `simulated` | tests / `aftman demo` | in-process | Yes (synthetic) | n/a | — |
 
 `aftman doctor` reports each backend's availability and version. A backend whose binary is missing
@@ -745,10 +745,11 @@ be recorded in `meta.json`, and print a warning; until it is built it is refused
 repository) one step earlier: instead of noticing drift after the agent has acted, the agent's
 project-local extensions are never loaded.
 
-On the herdr surface, `interactive` is genuinely useful: herdr classifies a waiting agent as
-`blocked`, aftman turns that into an `EscalationRaised`, and the human answers in the pane. On the
-daemon/headless surface there is no human, so `interactive` is refused at startup with a message
-pointing at herdr.
+On the herdr surface (`--worker herdr:pane` with `HERDR_ENV=1`), `interactive` is genuinely
+useful: herdr classifies a waiting agent as `blocked`, aftman turns that into an
+`EscalationRaised`, and the human answers in the pane. On every other surface there is no human,
+so `interactive` is refused at startup with a message pointing at herdr; a `herdr:pane` run that
+fell back to a subprocess backend refuses it too.
 
 Aftman does **not** sandbox by itself. It passes flags and documents this; it never claims to
 contain a worker it did not contain.
@@ -769,10 +770,24 @@ group, with the same streaming and termination rules. The mission file is create
 
 This is the escape hatch for any agent aftman does not ship a backend for.
 
-## 10. `herdr-pane`
+## 10. `herdr-pane` (built, M6)
 
 The broadest integration: it works with **any** agent herdr recognizes, not just the three above.
-herdr is optional and this backend is the only place herdr is referenced outside the surface layer.
+herdr is optional and `aftman-workers::herdr` is the only place `HERDR_ENV` or the herdr binary is
+named outside the surface composition (AGENTS.md hard rule 6).
+
+```bash
+aftman run --repo . --job "..." --worker herdr:pane --kind claude
+```
+
+`--kind` is required for `herdr:pane` and refused for other workers. Calling
+`pane split`/`agent …` requires `HERDR_ENV=1` in the daemon/client context. When it is unset (or
+not `1`), **no herdr process is executed**: for `pi`/`agy`/`claude` the factory falls back to the
+ordinary subprocess backend for that kind and records `launch.herdr = "fallback: HERDR_ENV is not
+1"` plus `worker_requested = "herdr:pane"`. Other kinds fail at startup rather than pretending.
+The herdr context (`HERDR_ENV`, `HERDR_PANE_ID`, `HERDR_WORKSPACE_ID`, `HERDR_TAB_ID`,
+`HERDR_SOCKET_PATH`) is forwarded from the client shell when this is inside WSL, or captured by the
+daemon, and every herdr CLI call goes through `worker_environment()` like any other subprocess.
 
 Sequence, using only verified herdr commands:
 
@@ -793,7 +808,7 @@ Mapping to the trait:
 | `run()` | split → `agent start` → `agent prompt --wait`; poll `agent get` for state; read output tails with `agent read` |
 | `steer()` | `agent prompt <name> "<message>"`; reject if state is `blocked` |
 | `terminate()` | `agent send-keys <name> ctrl+c`, then `esc`; close only panes aftman created |
-| `artifact_ref()` | the agent name and pane id, so the CLI/web surface can deep-link |
+| `artifact_ref()` | the pane id, published via `WorkerSignal::Artifact` and stored on the worker record so the CLI/web surface can deep-link; the generated agent name (`aftman-<hex>`) is logged |
 
 Rules copied from the herdr contract, because violating them is user-hostile:
 
@@ -807,7 +822,18 @@ Rules copied from the herdr contract, because violating them is user-hostile:
   and is never mapped to success.
 
 Because the pane's agent is a live interactive session, this backend is **steerable** and is the
-only backend where the `interactive` permission mode is allowed.
+only backend where the `interactive` permission mode is allowed. A `blocked` agent is reported as a
+`WorkerSignal::Blocked` and becomes an `EscalationRaised` of kind `worker_blocked` (never
+`worker_stuck`); the run resumes when the escalation is answered. `unknown` is never mapped to
+success and is polled until a real state or the worker timeout; `done`/`idle` end only the worker
+turn, and the run still has to pass the decision model and policy.
+
+**Level 1 notifications.** When `HERDR_ENV=1`, the composition root injects a herdr notifier into
+the runtime; an escalation and a run reaching a terminal status each invoke
+`herdr notification show` at most once (rate-limited per run/event), via the same scrubbed
+environment. With `HERDR_ENV` unset, no notification process is started. The `[herdr] enabled`
+config table is still design and refused (docs/02-lld.md §12), so when the env is set notifications
+are on.
 
 ## 11. Termination
 

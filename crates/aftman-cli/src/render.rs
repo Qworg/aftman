@@ -479,6 +479,17 @@ fn rounded_margin(value: &Value) -> String {
     )
 }
 
+/// The shortlisted model an event says was chosen, and why (`docs/04-workers.md` §14).
+fn worker_choice(event: &EventEnvelope, choice: &Value) -> Option<String> {
+    let choice: aftman_core::shortlist::WorkerChoice =
+        serde_json::from_value(choice.clone()).ok()?;
+    Some(format!(
+        "[{:>4}] worker model {}",
+        event.seq.get(),
+        choice.describe()
+    ))
+}
+
 /// `aftman decisions`: every selection, suppression, and ensemble resolution.
 #[must_use]
 pub fn decision_lines(events: &[EventEnvelope]) -> Vec<String> {
@@ -535,6 +546,7 @@ pub fn decision_lines(events: &[EventEnvelope]) -> Vec<String> {
                     }
                 }
                 out.extend(said);
+                out.extend(worker_choice(event, &event.payload["worker"]));
             }
             EventKind::EnsembleResolved => {
                 let unresolved = event.payload["unresolved"].as_array().map_or(0, Vec::len);
@@ -563,6 +575,11 @@ pub fn decision_lines(events: &[EventEnvelope]) -> Vec<String> {
                 }
             }
             EventKind::WorkerStarted => {
+                // Routing said which model comes first; said again only when it changed.
+                let choice = &event.payload["choice"];
+                if choice["passed_over"].is_array() {
+                    out.extend(worker_choice(event, choice));
+                }
                 // The runtime carrying out a `Retry`: whether it continued the session.
                 if let Some(retry) = retry_continuity(event) {
                     out.push(format!(
@@ -636,6 +653,47 @@ mod tests {
             kind,
             payload,
         )
+    }
+
+    #[test]
+    fn decisions_say_which_models_were_used_and_why() {
+        let over = |candidate: &str, reason: &str, resting: bool| json!({"candidate": candidate, "reason": reason, "resting": resting});
+        let first_choice = json!({"candidate": "a/m"});
+        let fell_back = json!({
+            "candidate": "b/m",
+            "passed_over": [over("a/m", "credit_exhausted", true)],
+        });
+        let choice = json!({
+            "candidate": "claude/small", "strength": "light", "needed": "light", "demanding": 0.12,
+        });
+        let moved = json!({
+            "candidate": "claude/big", "strength": "strong", "needed": "light", "demanding": 0.12,
+            "passed_over": [over("claude/small", "usage_limit", false)],
+        });
+        let lines = decision_lines(&[
+            event(
+                1,
+                EventKind::JobRouted,
+                json!({"route": first_choice, "worker": choice}),
+            ),
+            event(2, EventKind::WorkerStarted, json!({"choice": choice})),
+            // Two requests of one cycle that fell back the same way are one line.
+            event(
+                3,
+                EventKind::AssessmentCompleted,
+                json!({"requests": [{"route": fell_back}, {"route": fell_back}, {}]}),
+            ),
+            event(4, EventKind::WorkerStarted, json!({"choice": moved})),
+        ]);
+        assert_eq!(
+            lines,
+            [
+                "[   1] worker model claude/small (light): job wants light (0.12 demanding)",
+                "[   3] decision model b/m: passed over a/m (credit_exhausted, resting)",
+                "[   4] worker model claude/big (strong): job wants light (0.12 demanding); \
+                 passed over claude/small (usage_limit)",
+            ]
+        );
     }
 
     #[test]

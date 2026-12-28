@@ -28,6 +28,7 @@ pub trait Worker: Send + Sync {
 | `claude` | `--worker claude` | `claude -p --output-format stream-json` | No (resume only) | `--permission-mode` / `--permission-prompts` | claude 2.1.299; claude 2.1.340 (a failed run, `--resume`) |
 | `generic` | `--worker generic --cmd …` | operator-supplied argv template | No | operator's responsibility | — |
 | `herdr-pane` | `--worker herdr:pane --kind <agent>` | drives a herdr pane + recognized agent | **Yes** (`agent prompt`) | passed to `claude`/`agy`/`pi`, otherwise `interactive` only (§10) | herdr 0.9.5 |
+| one of the above | `--worker auto` | `pi`, `agy` or `claude`, chosen from the operator's list — see §14 | No | as the backend chosen | — |
 | `simulated` | tests / `aftman demo` | in-process | Yes (synthetic) | n/a | — |
 
 `aftman doctor` reports each backend's availability and version. A backend whose binary is missing
@@ -980,3 +981,53 @@ input (§3.2). The grace and the kill are the same.
   for v1; see [09-plan.md](09-plan.md).
 - **A transcript-independent "the worker says it is done" fast path.** A worker's own claim is one
   input among many, never a terminal state.
+
+## 14. Choosing the model: `--worker auto`
+
+An operator who has several coding models lists the ones aftman may use, in order of preference,
+in their own `config.toml`:
+
+```toml
+[[workers.models]]
+model = "claude/claude-haiku-5-5"   # <backend>/<model>: pi, agy or claude
+strength = "light"                  # light | standard | strong, in the operator's judgment
+effort = "low"                      # optional; as --effort
+
+[[workers.models]]
+model = "claude/claude-opus-5-6"
+strength = "strong"
+```
+
+`aftman run --worker auto` then chooses one for the job:
+
+1. **The decision model is asked one question**, in the routing request and over the job text alone:
+   does this job need one of the most capable models? It is not asked when every listed model has
+   the same strength. It is never told what the models are, and cannot name one.
+2. **Policy turns the probability into a strength** (`aftman_core::shortlist`): below 0.35 `light`,
+   below 0.70 `standard`, otherwise `strong`. No answer means `strong`: too much model costs money,
+   too little costs a worker and an attempt.
+3. **The strength picks from the list**: that strength first, then the nearest stronger, then the
+   nearest weaker, in the operator's order within one strength. A model whose agent is not on the
+   worker's `PATH` is passed over (`not_installed`).
+
+Every worker of the run, verifiers included, uses the chosen model, until one **fails because the
+model could not be used**: its agent's own terminal error says it is over a usage limit or out of
+credit (`usage_limit`), or that the model does not exist or is not accessible (`model_unavailable`).
+That model is then out for the rest of the run and the next in line takes over. The failed worker
+still counts against the attempt and worker limits. A backend session is never continued on another
+model (`different_model`, §2.1). Any other failure keeps the model: whether the work is going badly
+is the checks' question, not this one's. With nothing left the last choice stands and the limits end
+the run with a person.
+
+**The record.** `JOB_ROUTED` carries `worker`, and each `WORKER_STARTED` `choice`: the `candidate`,
+its `strength`, the strength `needed`, the probability (`demanding`), and `passed_over` with a reason
+each. `aftman decisions` prints them.
+
+**What it refuses.** An empty list; more than 16 entries or one twice; an entry whose permission
+posture its backend cannot express (`pi` under `sandboxed` without `--external-sandbox`, as for
+`--worker pi`); and `--model`, `--effort`, `--cmd`, `--kind` or `--steer` beside it. The list is read
+from the operator's `config.toml` and nowhere else: nothing in a repository can add to it or choose
+from it. `aftman doctor` prints the list and which agents are installed. It does not check that a
+model name is one the agent accepts, because only starting the agent would tell.
+
+`herdr:pane` agents cannot be listed yet.

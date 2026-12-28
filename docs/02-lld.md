@@ -724,7 +724,10 @@ Variant notes, because three of these were previously cited in prose without exi
   (`killed` | `already_gone` | `unverified`) and `detail`.
 - `JobRouted` — the routing decision, with each conditional responsibility's probability and
   threshold. Replaces the earlier `RESPONSIBILITIES_ACTIVATED` label
-  ([05-responsibilities.md §5](05-responsibilities.md)).
+  ([05-responsibilities.md §5](05-responsibilities.md)). `route` says which configured decision
+  model answered and why (doc 03 §4; `ASSESSMENT_COMPLETED` has one per entry of `requests`), and
+  `worker` which coding model `--worker auto` chose and why, as `choice` does in each
+  `WORKER_STARTED` of such a run (doc 04 §14).
 - `AssessmentSkippedUnchanged` — a cycle that the content digest found unchanged (`§7.1`). Recorded
   so "why did supervision not react?" is answerable.
 - `ModelError`, `RateLimited`, `BudgetExceeded` — distinct kinds rather than payloads inside `Error`,
@@ -1344,6 +1347,11 @@ resume_on_retry = false     # read (M8); docs/04-workers.md §2.1
 # (read (M8); docs/04-workers.md §8.1). Each value is a Claude tool permission pattern.
 # "/home/me/project" = ["Bash(python3 -m unittest:*)"]
 
+[[workers.models]]          # read (#47); the list --worker auto chooses from, docs/04-workers.md §14
+model = "claude/claude-opus-5-6"   # <backend>/<model>
+strength = "strong"         # light | standard | strong
+# effort = "high"           # optional
+
 [ensemble]
 enabled = false             # see docs/06-ensemble.md; false ⇒ exact upstream thresholds
 uncertainty_margin = 0.15
@@ -1398,7 +1406,7 @@ each with `deny_unknown_fields` on its own table. `aftman-jev` reads `[jev]` (`c
 `[jev.systems.<name>]` with `base_url` + `api_key_env`) through `resolve_pool_with`, and the
 other loaders accept that table unread. The web surface reads `[web]` at `aftman serve`. The run
 factory reads `[workers]` at every run start (`factory::load_workers_from`),
-of which `resume_on_retry` and `[workers.claude.allowed_tools]` are built: the other keys
+of which `resume_on_retry`, `[workers.claude.allowed_tools]` and `[[workers.models]]` are built: the other keys
 sketched above (`default`, `terminate_grace_ms`) and in doc 04 §8 are refused as unknown until
 they are. The allowlist table is validated when read (absolute repository keys, at most 32
 entries of 256 characters each, no empty entries or control characters). The web and ensemble
@@ -1413,7 +1421,7 @@ credentials `TYPESAFE_*`), the bundled responsibility definitions and evidence p
 with `deny_unknown_fields`), and compiled defaults for the remaining sections: `[obs]` is
 `ObsCaps::default()`, `[runtime]` is `RunConfig::default()`, `[jev.budget]` is the budget module's
 constants. `[jev.budget]`, `[obs]`, `[runtime]` and `[herdr]`, and every `[workers]` key
-but `resume_on_retry` and `[workers.claude.allowed_tools]`, are **designed but not yet read**,
+but `resume_on_retry`, `[workers.claude.allowed_tools]` and `[[workers.models]]`, are **designed but not yet read**,
 and are refused if present rather than silently ignored. `[jev].candidates` and
 `[jev.systems]` are read by `aftman-jev`; unknown keys inside `[jev]` are refused, and every
 candidate must name a configured system. `aftman doctor` prints

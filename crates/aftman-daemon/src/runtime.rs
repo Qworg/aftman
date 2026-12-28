@@ -45,6 +45,7 @@ use aftman_core::observation::{AssessedStates, EventSummary, Observation};
 use aftman_core::responsibility::ResponsibilityRegistry;
 use aftman_core::routing;
 use aftman_core::run::{AnsweredEscalation, Escalation, EscalationKind, RunHeader, RunState};
+use aftman_core::shortlist::{self, Candidate, Strength, Unavailable, WorkerChoice};
 use aftman_core::worker::{
     FreshStart, RetryContinuity, SteerOutcome, SteerRecord, SteerSource, TerminateReason, Worker,
     WorkerCtx, WorkerError, WorkerEventSink, WorkerOutcome, WorkerRecord, WorkerSignal,
@@ -105,6 +106,39 @@ pub struct RuntimeDeps {
     /// **Values must never be recorded.** Names are written to `RUN_CREATED` under
     /// `launch`; values reach a subprocess and nothing else.
     pub forwarded_env: BTreeMap<String, String>,
+}
+
+/// One model of a `--worker auto` shortlist, ready to run (`docs/04-workers.md` §14).
+pub struct ShortlistedWorker {
+    /// What policy chooses by. `unavailable` is what is already known at the start.
+    pub candidate: Candidate,
+    pub kind: WorkerKind,
+    pub model: String,
+    pub worker: Arc<dyn Worker>,
+}
+
+/// The shortlist of a run and which of it is in use.
+struct Shortlist {
+    workers: Vec<ShortlistedWorker>,
+    /// Held only to read or write it, never across an `await`.
+    state: Mutex<ShortlistState>,
+}
+
+struct ShortlistState {
+    /// As [`ShortlistedWorker::candidate`], with what the run has found out since.
+    candidates: Vec<Candidate>,
+    needed: Strength,
+    demanding: Option<f32>,
+    /// `None` until routing has said what the job wants.
+    chosen: Option<(usize, WorkerChoice)>,
+}
+
+/// The worker the next start uses.
+struct Selected {
+    worker: Arc<dyn Worker>,
+    kind: WorkerKind,
+    model: Option<String>,
+    choice: Option<WorkerChoice>,
 }
 
 /// Most `launch` entries recorded in `RUN_CREATED`.
@@ -558,6 +592,15 @@ const REAP_REISSUE: Duration = Duration::from_millis(50);
 /// backend's own interrupt-then-kill grace (5 s by default).
 const REAP_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// A worker choice as events record it: rounded, as every probability people read is.
+fn choice_payload(choice: &WorkerChoice) -> serde_json::Value {
+    let mut payload = json!(choice);
+    if let Some(p) = choice.demanding {
+        payload["demanding"] = json!(round4(p));
+    }
+    payload
+}
+
 /// The outcome recorded for a worker task that ended without reporting (a panic).
 fn lost_worker_outcome() -> WorkerOutcome {
     WorkerOutcome::StreamError {
@@ -570,6 +613,7 @@ pub struct FactoryRuntime {
     deps: RuntimeDeps,
     builder: ObservationBuilder,
     ensemble_tap: Option<EnsembleTap>,
+    shortlist: Option<Shortlist>,
 }
 
 impl FactoryRuntime {
@@ -602,6 +646,89 @@ impl FactoryRuntime {
             deps,
             builder,
             ensemble_tap: None,
+            shortlist: None,
+        }
+    }
+
+    /// Choose each worker from these instead of using [`RuntimeDeps::worker`]
+    /// (`--worker auto`, `docs/04-workers.md` §14). The operator's order; an empty list
+    /// changes nothing.
+    #[must_use]
+    pub fn with_shortlist(mut self, workers: Vec<ShortlistedWorker>) -> Self {
+        let candidates: Vec<Candidate> = workers.iter().map(|w| w.candidate.clone()).collect();
+        self.shortlist = (!workers.is_empty()).then(|| Shortlist {
+            workers,
+            state: Mutex::new(ShortlistState {
+                candidates,
+                needed: Strength::needed(None),
+                demanding: None,
+                chosen: None,
+            }),
+        });
+        self
+    }
+
+    /// Whether the shortlist has more than one strength, so that how demanding the job is
+    /// would change the choice.
+    fn strengths_differ(&self) -> bool {
+        self.shortlist.as_ref().is_some_and(|list| {
+            list.workers
+                .windows(2)
+                .any(|pair| pair[0].candidate.strength != pair[1].candidate.strength)
+        })
+    }
+
+    /// Choose the run's model from the shortlist, now that routing has answered.
+    fn choose_worker(&self, demanding: Option<f32>) -> Option<WorkerChoice> {
+        let list = self.shortlist.as_ref()?;
+        let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.demanding = demanding;
+        state.needed = Strength::needed(demanding);
+        state.chosen = shortlist::choose(&state.candidates, state.needed, demanding);
+        state.chosen.as_ref().map(|(_, choice)| choice.clone())
+    }
+
+    /// Before a worker starts: if the last one failed because its model could not be used,
+    /// that model is out for the rest of the run and the next in line takes over. With none
+    /// left the choice stands, and policy's attempt limit ends the run.
+    fn move_on_if_unavailable(&self, workers: &[WorkerRecord]) {
+        let (Some(list), Some(last)) = (&self.shortlist, workers.last()) else {
+            return;
+        };
+        let Some(reason) = Unavailable::from_failed_worker(last) else {
+            return;
+        };
+        let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = &mut *state;
+        for candidate in &mut state.candidates {
+            if Some(&candidate.label) == last.candidate.as_ref() {
+                candidate.unavailable = Some(reason);
+            }
+        }
+        if let Some(next) = shortlist::choose(&state.candidates, state.needed, state.demanding) {
+            state.chosen = Some(next);
+        }
+    }
+
+    /// The worker in use: the chosen one of the shortlist, or the only one there is.
+    fn selected(&self) -> Selected {
+        if let Some(list) = &self.shortlist {
+            let state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((index, choice)) = &state.chosen {
+                let entry = &list.workers[*index];
+                return Selected {
+                    worker: Arc::clone(&entry.worker),
+                    kind: entry.kind,
+                    model: Some(entry.model.clone()),
+                    choice: Some(choice.clone()),
+                };
+            }
+        }
+        Selected {
+            worker: Arc::clone(&self.deps.worker),
+            kind: self.deps.config.worker,
+            model: self.deps.config.worker_model.clone(),
+            choice: None,
         }
     }
 
@@ -785,9 +912,11 @@ impl FactoryRuntime {
             &aftman_core::model::AskContext::for_run(Purpose::Routing, run_id, AssessmentSeq(0)),
             &self.deps.definitions,
             &job.prompt,
+            self.strengths_differ(),
             &self.deps.jev_budget,
         )
         .await;
+        let choice = self.choose_worker(routing_outcome.demanding);
 
         let mut routing_payload = json!({
             "activated": routing_outcome.activated.iter().map(ToString::to_string).collect::<Vec<_>>(),
@@ -806,6 +935,9 @@ impl FactoryRuntime {
         }
         if let Some(route) = &routing_outcome.route {
             routing_payload["route"] = json!(route);
+        }
+        if let Some(choice) = &choice {
+            routing_payload["worker"] = choice_payload(choice);
         }
         self.emit(state, EventKind::JobRouted, routing_payload)
             .await?;
@@ -2128,7 +2260,7 @@ impl FactoryRuntime {
     /// repeated until the task reports, and the task is aborted if it does not within
     /// `REAP_TIMEOUT` (backends kill their process group when dropped).
     async fn terminate_and_reap(&self, handle: &mut WorkerHandle, reason: TerminateReason) {
-        let worker = Arc::clone(&self.deps.worker);
+        let worker = self.selected().worker;
         let id = handle.id;
         let reissue = async {
             loop {
@@ -2173,7 +2305,7 @@ impl FactoryRuntime {
         else {
             return Ok(None);
         };
-        let outcome = match self.deps.worker.steer(message).await {
+        let outcome = match self.selected().worker.steer(message).await {
             Ok(outcome) => outcome,
             Err(WorkerError::SteeringUnsupported) => SteerOutcome::Unsupported,
             Err(error) => SteerOutcome::Rejected {
@@ -3143,6 +3275,12 @@ impl FactoryRuntime {
             Some(start) => (Some(start.continuity), start.session),
             None => (None, None),
         };
+        let Selected {
+            worker,
+            kind,
+            model,
+            choice,
+        } = self.selected();
         let id = WorkerId::new();
         let capacity = self.deps.config.obs_tail_chars.max(4_096);
         let output = Arc::new(Mutex::new(BoundedLog::new(capacity, capacity)));
@@ -3150,28 +3288,33 @@ impl FactoryRuntime {
 
         let mut record = WorkerRecord::new(
             id,
-            self.deps.config.worker,
+            kind,
             task,
             mission.clone(),
             BoundedLog::new(capacity, capacity),
-            self.deps.worker.supports_steering(),
+            worker.supports_steering(),
         );
+        record.candidate = choice.as_ref().map(|choice| choice.candidate.clone());
         record.parent = parent;
         record.resume = continuity;
         record.status = WorkerStatus::Running;
         record.started_at = Some(self.now());
-        record.artifact_ref = self.deps.worker.artifact_ref();
+        record.artifact_ref = worker.artifact_ref();
         state.workers.push(record);
         // What a verifier checked is no longer the tree once code work starts again.
         state.counters.record_worker_started(task);
 
         let mut started = json!({
             "worker_id": id.to_string(),
-            "kind": self.deps.config.worker.as_str(),
+            "kind": kind.as_str(),
             "task": format!("{task:?}"),
             "mission_excerpt": mission.chars().take(200).collect::<String>(),
-            "supports_steering": self.deps.worker.supports_steering(),
+            "supports_steering": worker.supports_steering(),
         });
+        // Which of a shortlist it runs on, and why (`docs/04-workers.md` §14).
+        if let Some(choice) = &choice {
+            started["choice"] = choice_payload(choice);
+        }
         // Whether a retry continued an earlier session, and from which worker; never the
         // session id, which is an argv value and not evidence (`docs/04-workers.md` §2.1).
         if let Some(continuity) = &continuity {
@@ -3185,11 +3328,11 @@ impl FactoryRuntime {
 
         let ctx = WorkerCtx {
             id,
-            kind: self.deps.config.worker,
+            kind,
             task,
             repo: job.repo.clone(),
             mission,
-            model: self.deps.config.worker_model.clone(),
+            model,
             timeout: self.deps.config.worker_timeout,
             resume: session,
             // The client's allowlisted environment, so the worker finds the toolchain the
@@ -3209,7 +3352,6 @@ impl FactoryRuntime {
             })),
         };
 
-        let worker = Arc::clone(&self.deps.worker);
         let task = tokio::spawn(async move {
             let outcome = worker.run(ctx, sink).await;
             let _ = done_tx.send(outcome);
@@ -3246,6 +3388,7 @@ impl FactoryRuntime {
                 if worker.is_some() {
                     return Ok(worker);
                 }
+                self.move_on_if_unavailable(&state.workers);
                 let mission = code_mission(job, observation);
                 Ok(Some(
                     self.start_worker(state, job, TaskKind::Code, mission, None, None)
@@ -3267,10 +3410,13 @@ impl FactoryRuntime {
                 // `--resume-on-retry`, the new worker continues the session of the one it
                 // replaces, when that is possible, and is told why it is being resumed rather
                 // than sent the whole mission again (`docs/04-workers.md` §2.1).
+                self.move_on_if_unavailable(&state.workers);
+                let next = self.selected();
                 let start = match retry_session(
                     self.deps.config.resume_on_retry,
-                    self.deps.worker.can_resume(),
-                    self.deps.config.worker,
+                    next.worker.can_resume(),
+                    next.kind,
+                    next.choice.as_ref().map(|choice| choice.candidate.as_str()),
                     &state.workers,
                 ) {
                     Ok((from, session)) => RetryStart {
@@ -3308,6 +3454,7 @@ impl FactoryRuntime {
                 if state.counters.verifier_modified_repo {
                     return Ok(None);
                 }
+                self.move_on_if_unavailable(&state.workers);
                 let mission = verify_mission(job);
                 // Taken once the superseded worker has been reaped and before the verifier
                 // exists, so a difference afterwards is something written while it ran.
@@ -3329,7 +3476,7 @@ impl FactoryRuntime {
                 let message = reason.clone();
                 // A failed delivery is an outcome, not a reason to drop the handle (and
                 // with it the only way to reap the worker).
-                let outcome = match self.deps.worker.steer(&message).await {
+                let outcome = match self.selected().worker.steer(&message).await {
                     Ok(outcome) => outcome,
                     Err(WorkerError::SteeringUnsupported) => SteerOutcome::Unsupported,
                     Err(error) => SteerOutcome::Rejected {
@@ -4194,6 +4341,7 @@ pub fn retry_session(
     enabled: bool,
     backend_resumes: bool,
     kind: WorkerKind,
+    candidate: Option<&str>,
     workers: &[WorkerRecord],
 ) -> Result<(WorkerId, String), FreshStart> {
     if !enabled {
@@ -4208,6 +4356,9 @@ pub fn retry_session(
     }
     if previous.kind != kind {
         return Err(FreshStart::DifferentBackend);
+    }
+    if previous.candidate.as_deref() != candidate {
+        return Err(FreshStart::DifferentModel);
     }
     previous
         .activity
@@ -4448,7 +4599,7 @@ mod tests {
         let previous = record(WorkerKind::Claude, TaskKind::Code, Some("sess-1"));
         let id = previous.id;
         assert_eq!(
-            retry_session(true, true, WorkerKind::Claude, &[previous]),
+            retry_session(true, true, WorkerKind::Claude, None, &[previous]),
             Ok((id, "sess-1".to_owned()))
         );
     }
@@ -4459,26 +4610,26 @@ mod tests {
         let claude = WorkerKind::Claude;
         // Off, which is the default.
         assert_eq!(
-            retry_session(false, true, claude, &[code(Some("s"))]),
+            retry_session(false, true, claude, None, &[code(Some("s"))]),
             Err(FreshStart::Disabled)
         );
         // A backend with no session to continue.
         assert_eq!(
-            retry_session(true, false, WorkerKind::Pi, &[code(Some("s"))]),
+            retry_session(true, false, WorkerKind::Pi, None, &[code(Some("s"))]),
             Err(FreshStart::BackendCannotResume)
         );
         // Nothing before it.
         assert_eq!(
-            retry_session(true, true, claude, &[]),
+            retry_session(true, true, claude, None, &[]),
             Err(FreshStart::NoPreviousWorker)
         );
         // No id, or one that may not be handed back.
         assert_eq!(
-            retry_session(true, true, claude, &[code(None)]),
+            retry_session(true, true, claude, None, &[code(None)]),
             Err(FreshStart::NoSessionId)
         );
         assert_eq!(
-            retry_session(true, true, claude, &[code(Some("-rf"))]),
+            retry_session(true, true, claude, None, &[code(Some("-rf"))]),
             Err(FreshStart::NoSessionId)
         );
         // Another backend's session.
@@ -4487,6 +4638,7 @@ mod tests {
                 true,
                 true,
                 claude,
+                None,
                 &[record(WorkerKind::Agy, TaskKind::Code, Some("conv"))]
             ),
             Err(FreshStart::DifferentBackend)
@@ -4502,6 +4654,7 @@ mod tests {
                 true,
                 true,
                 WorkerKind::Claude,
+                None,
                 std::slice::from_ref(&verifier)
             ),
             Err(FreshStart::PreviousWasVerifier)
@@ -4509,7 +4662,7 @@ mod tests {
         // Nor is the coding session before it: that turn ended before the tree was judged.
         let coder = record(WorkerKind::Claude, TaskKind::Code, Some("code-sess"));
         assert_eq!(
-            retry_session(true, true, WorkerKind::Claude, &[coder, verifier]),
+            retry_session(true, true, WorkerKind::Claude, None, &[coder, verifier]),
             Err(FreshStart::PreviousWasVerifier)
         );
     }

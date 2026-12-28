@@ -49,8 +49,10 @@ use aftman_core::ids::RunId;
 use aftman_core::job::{Job, JobSource, RunConfig, VerifyPolicy, WorkerKind};
 use aftman_core::model::DecisionModel;
 use aftman_core::responsibility::ResponsibilityRegistry;
+use aftman_core::shortlist::{Candidate, MAX_WORKER_MODELS, Strength, Unavailable};
 use aftman_core::testing::SimulatedModel;
 use aftman_core::worker::Worker;
+use aftman_daemon::ShortlistedWorker;
 use aftman_daemon::protocol::{
     ErrorCode, JevUsageParams, ProtocolError, ResponsibilityInfo, ResponsibilityListResult,
     RunStartParams,
@@ -116,7 +118,79 @@ pub struct WorkerSettings {
     /// Claude-specific worker settings (`docs/04-workers.md` §8.1).
     #[serde(default)]
     pub claude: ClaudeWorkerSettings,
+    /// `[[workers.models]]`: the coding models `--worker auto` may choose from, in order of
+    /// preference (`docs/04-workers.md` §14).
+    #[serde(default)]
+    pub models: Vec<WorkerModel>,
 }
+
+/// One `[[workers.models]]` entry.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerModel {
+    /// `<backend>/<model>`: `pi`, `agy` or `claude`, and a model as that agent names it.
+    pub model: String,
+    pub strength: Strength,
+    #[serde(default)]
+    pub effort: Option<String>,
+}
+
+impl WorkerModel {
+    /// The backend and the model it is given.
+    ///
+    /// # Errors
+    /// What is wrong with the entry.
+    pub fn parse(&self) -> Result<(WorkerKind, &str), String> {
+        let label = &self.model;
+        let (backend, model) = label
+            .split_once('/')
+            .ok_or_else(|| format!("`{label}` is not `<backend>/<model>`"))?;
+        let kind = match backend {
+            "pi" => WorkerKind::Pi,
+            "agy" => WorkerKind::Agy,
+            "claude" => WorkerKind::Claude,
+            other => {
+                return Err(format!(
+                    "`{label}`: `{other}` is not a backend a shortlist can use (pi, agy, claude)"
+                ));
+            }
+        };
+        // Both become argv values, so neither may read as a flag.
+        let plain = |text: &str, max: usize| {
+            !text.is_empty()
+                && text.len() <= max
+                && !text.starts_with('-')
+                && !text.contains(|c: char| c.is_whitespace() || c.is_control())
+        };
+        if !plain(model, 128) {
+            return Err(format!(
+                "`{label}`: the model must be 1 to 128 characters, without spaces, and not \
+                 start with `-`"
+            ));
+        }
+        if self.effort.as_deref().is_some_and(|e| !plain(e, 32)) {
+            return Err(format!(
+                "`{label}`: the effort must be 1 to 32 characters, without spaces, and not \
+                 start with `-`"
+            ));
+        }
+        Ok((kind, model))
+    }
+
+    /// Whether this entry's agent is on `environment`'s `PATH`.
+    #[must_use]
+    pub fn installed(&self, environment: &[(String, String)]) -> bool {
+        self.parse().is_ok_and(|(kind, _)| {
+            matches!(
+                aftman_workers::backends::preflight_spec(kind, "preflight"),
+                Some(Ok(spec)) if crate::verified::resolve(&spec.program, environment).is_some()
+            )
+        })
+    }
+}
+
+/// The worker name that means "choose from `[[workers.models]]`".
+pub const AUTO_WORKER: &str = "auto";
 
 /// The `[workers.claude]` table: Claude's sandboxed-posture allowlist.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
@@ -411,9 +485,12 @@ impl CliFactory {
             }
         }
 
-        let mut config = run_config(params)?;
         let worker_settings = load_workers_from(self.inputs.config_file.as_deref())
             .map_err(|e| config_error(e.to_string()))?;
+        if params.worker.as_deref() == Some(AUTO_WORKER) {
+            check_auto(params, &worker_settings)?;
+        }
+        let mut config = run_config(params, &worker_settings)?;
         // `--resume-on-retry` turns it on for this run; it never turns off the file's setting.
         config.resume_on_retry |= worker_settings.resume_on_retry;
         config.resume_on_retry |= params.resume_on_retry;
@@ -494,7 +571,17 @@ impl CliFactory {
                 format!("{} ({})", entry.cli_version, entry.cli_path.display()),
             );
         }
-        let worker: Arc<dyn Worker> = if let Some(kind) = &herdr_pane_kind {
+        let shortlist = if params.worker.as_deref() == Some(AUTO_WORKER) {
+            self.build_shortlist(params, &worker_settings, &config, &options)?
+        } else {
+            Vec::new()
+        };
+        let worker: Arc<dyn Worker> = if let Some(first) = shortlist
+            .iter()
+            .find(|entry| entry.candidate.unavailable.is_none())
+        {
+            Arc::clone(&first.worker)
+        } else if let Some(kind) = &herdr_pane_kind {
             let args = aftman_workers::backends::herdr_agent_args(kind, &options)
                 .map_err(|e| config_error(e.to_string()))?;
             Arc::new(HerdrPaneWorker::new(
@@ -541,7 +628,24 @@ impl CliFactory {
             }
             .to_owned(),
         );
-        launch.insert("worker".to_owned(), config.worker.as_str().to_owned());
+        if shortlist.is_empty() {
+            launch.insert("worker".to_owned(), config.worker.as_str().to_owned());
+        } else {
+            launch.insert("worker".to_owned(), AUTO_WORKER.to_owned());
+            // Every entry, though a long list is cut to the record's bound: the choice itself
+            // is in `JOB_ROUTED` and each `WORKER_STARTED`.
+            launch.insert(
+                "worker_models".to_owned(),
+                shortlist
+                    .iter()
+                    .map(|entry| {
+                        let c = &entry.candidate;
+                        format!("{} ({})", c.label, c.strength.as_str())
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
         // What a retry does with the replaced worker's session: `on` only matters where the
         // backend can resume one, and the worker's record says, per retry, what happened.
         launch.insert(
@@ -615,7 +719,8 @@ impl CliFactory {
             // records only the names.
             forwarded_env: params.env.clone(),
             jev_budget,
-        });
+        })
+        .with_shortlist(shortlist);
         Ok(Prepared {
             built: BuiltRun {
                 runtime: Arc::new(runtime),
@@ -626,6 +731,63 @@ impl CliFactory {
                 },
             },
         })
+    }
+
+    /// The run's shortlist, from `[[workers.models]]`: every entry built and its posture
+    /// checked now, and one whose agent is not installed marked so rather than started.
+    fn build_shortlist(
+        &self,
+        params: &RunStartParams,
+        settings: &WorkerSettings,
+        config: &RunConfig,
+        options: &BackendOptions,
+    ) -> Result<Vec<ShortlistedWorker>, ProtocolError> {
+        let forwarded: Vec<(String, String)> = params
+            .env
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        let environment = aftman_workers::worker_environment(&forwarded);
+        let mut shortlist = Vec::new();
+        for entry in &settings.models {
+            let (kind, model) = entry.parse().map_err(config_error)?;
+            let options = BackendOptions {
+                model: Some(model.to_owned()),
+                effort: entry.effort.clone(),
+                allowed_tools: if kind == WorkerKind::Claude {
+                    claude_allowed_tools(settings, &params.repo)
+                } else {
+                    Vec::new()
+                },
+                ..options.clone()
+            };
+            let config = RunConfig {
+                worker: kind,
+                ..config.clone()
+            };
+            shortlist.push(ShortlistedWorker {
+                candidate: Candidate {
+                    label: entry.model.clone(),
+                    strength: entry.strength,
+                    unavailable: (!entry.installed(&environment))
+                        .then_some(Unavailable::NotInstalled),
+                },
+                kind,
+                model: model.to_owned(),
+                worker: build_worker(&config, &options, &self.data_dir).map_err(|error| {
+                    config_error(format!(
+                        "[[workers.models]] `{}`: {}",
+                        entry.model, error.message
+                    ))
+                })?,
+            });
+        }
+        if shortlist.iter().all(|w| w.candidate.unavailable.is_some()) {
+            return Err(config_error(
+                "--worker auto: none of the agents in [[workers.models]] is on the worker's PATH",
+            ));
+        }
+        Ok(shortlist)
     }
 
     /// The bundled responsibility definitions plus this factory's override directory.
@@ -801,12 +963,39 @@ pub fn resolve_worker(name: &str) -> Result<WorkerKind, ProtocolError> {
         "generic" => Ok(WorkerKind::Generic),
         "herdr:pane" => Ok(WorkerKind::HerdrPane),
         other => Err(config_error(format!(
-            "unknown worker `{other}` (try: simulated, pi, agy, claude, generic, herdr:pane)"
+            "unknown worker `{other}` (try: auto, simulated, pi, agy, claude, generic, herdr:pane)"
         ))),
     }
 }
 
-fn run_config(params: &RunStartParams) -> Result<RunConfig, ProtocolError> {
+/// Refuse what `--worker auto` cannot honour: a list to choose from, and nothing that would
+/// name the model a second way.
+fn check_auto(params: &RunStartParams, settings: &WorkerSettings) -> Result<(), ProtocolError> {
+    if settings.models.is_empty() {
+        return Err(config_error(
+            "--worker auto chooses from [[workers.models]] in config.toml, and none are listed",
+        ));
+    }
+    for (flag, given) in [
+        ("--model", params.model.is_some()),
+        ("--effort", params.effort.is_some()),
+        ("--cmd", params.cmd.is_some()),
+        ("--steer", params.steer),
+    ] {
+        if given {
+            return Err(config_error(format!(
+                "{flag} cannot be used with --worker auto: each model is configured in \
+                 [[workers.models]]. Name the worker to set it for one run."
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn run_config(
+    params: &RunStartParams,
+    settings: &WorkerSettings,
+) -> Result<RunConfig, ProtocolError> {
     let verify = match params.verify.as_deref().unwrap_or("when-asked") {
         "never" => VerifyPolicy::Never,
         "always" => VerifyPolicy::Always,
@@ -818,7 +1007,11 @@ fn run_config(params: &RunStartParams) -> Result<RunConfig, ProtocolError> {
         }
     };
     Ok(RunConfig {
-        worker: resolve_worker(params.worker.as_deref().unwrap_or("simulated"))?,
+        worker: match (params.worker.as_deref(), settings.models.first()) {
+            // What the run is until routing chooses.
+            (Some(AUTO_WORKER), Some(first)) => first.parse().map_err(config_error)?.0,
+            (name, _) => resolve_worker(name.unwrap_or("simulated"))?,
+        },
         worker_model: params.model.clone(),
         verify,
         escalation_timeout: params
@@ -993,6 +1186,22 @@ pub fn load_workers_from(path: Option<&Path>) -> Result<WorkerSettings, FactoryE
                 message: format!("[workers.claude.allowed_tools] `{repo}`: {error}"),
             }
         })?;
+    }
+    let refuse = |message: String| FactoryError::Workers {
+        path: path.to_owned(),
+        message: format!("[[workers.models]]: {message}"),
+    };
+    if workers.models.len() > MAX_WORKER_MODELS {
+        return Err(refuse(format!("at most {MAX_WORKER_MODELS} models")));
+    }
+    for (index, entry) in workers.models.iter().enumerate() {
+        entry.parse().map_err(refuse)?;
+        if workers.models[..index]
+            .iter()
+            .any(|e| e.model == entry.model)
+        {
+            return Err(refuse(format!("`{}` is listed twice", entry.model)));
+        }
     }
     Ok(workers)
 }
@@ -1170,6 +1379,116 @@ mod tests {
         assert_eq!(error.code, ErrorCode::InvalidConfig);
         assert!(error.message.contains("MY_MODEL_KEY"), "{}", error.message);
         assert!(!error.message.contains("sk-secret"), "{}", error.message);
+    }
+
+    /// A factory with `[[workers.models]]`, and a `PATH` holding only fake agents `found`.
+    fn auto(config: &str, found: &[&str]) -> (tempfile::TempDir, CliFactory, RunStartParams) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, config).unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for name in found {
+            let file = bin.join(name);
+            std::fs::write(&file, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let factory = CliFactory::new(
+            dir.path().join("state"),
+            FactoryInputs {
+                config_file: Some(path),
+                ..FactoryInputs::empty()
+            },
+            Mode::Embedded,
+        );
+        let mut p = params(dir.path());
+        p.worker = Some("auto".into());
+        p.env.insert("PATH".into(), bin.display().to_string());
+        (dir, factory, p)
+    }
+
+    const MODELS: &str = r#"
+[[workers.models]]
+model = "agy/some-light-model"
+strength = "light"
+[[workers.models]]
+model = "claude/some-strong-model"
+strength = "strong"
+effort = "high"
+"#;
+
+    #[tokio::test]
+    async fn auto_builds_the_configured_shortlist() {
+        let (_dir, factory, p) = auto(MODELS, &["claude"]);
+        let prepared = factory.prepare(&p, context()).await.unwrap();
+        assert_eq!(launch_value(&prepared, "worker").as_deref(), Some("auto"));
+        assert_eq!(
+            launch_value(&prepared, "worker_models").as_deref(),
+            Some("agy/some-light-model (light), claude/some-strong-model (strong)")
+        );
+        // Nothing installed is nothing to choose from.
+        let (_dir, factory, p) = auto(MODELS, &[]);
+        assert_eq!(code(&factory, &p).await, Some(ErrorCode::InvalidConfig));
+    }
+
+    #[tokio::test]
+    async fn auto_takes_its_models_from_the_operators_configuration_only() {
+        // A repository that carries a shortlist of its own changes nothing.
+        let (dir, factory, p) = auto("", &["agy", "claude"]);
+        std::fs::write(dir.path().join("aftman.toml"), MODELS).unwrap();
+        std::fs::create_dir_all(dir.path().join(".config/aftman")).unwrap();
+        std::fs::write(dir.path().join(".config/aftman/config.toml"), MODELS).unwrap();
+        let error = factory.prepare(&p, context()).await.err().unwrap();
+        assert!(
+            error.message.contains("none are listed"),
+            "{}",
+            error.message
+        );
+
+        // And nothing else on the command line may name a model beside it.
+        let (_dir, factory, p) = auto(MODELS, &["agy", "claude"]);
+        let changes: [fn(&mut RunStartParams); 4] = [
+            |p| p.model = Some("other".into()),
+            |p| p.effort = Some("low".into()),
+            |p| p.steer = true,
+            |p| p.kind = Some("claude".into()),
+        ];
+        for change in changes {
+            let mut p = p.clone();
+            change(&mut p);
+            assert_eq!(code(&factory, &p).await, Some(ErrorCode::InvalidConfig));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shortlist_entry_that_cannot_be_used_is_refused_by_name() {
+        for (entry, says) in [
+            (
+                "model = \"some-model\"\nstrength = \"light\"",
+                "<backend>/<model>",
+            ),
+            ("model = \"generic/x\"\nstrength = \"light\"", "generic"),
+            ("model = \"claude/--flag\"\nstrength = \"light\"", "--flag"),
+            ("model = \"claude/a b\"\nstrength = \"light\"", "a b"),
+            ("model = \"claude/a\"\nstrength = \"huge\"", "huge"),
+            (
+                "model = \"claude/a\"\nstrength = \"light\"\neffort = \"-x\"",
+                "effort",
+            ),
+            ("model = \"claude/a\"", "strength"),
+            // Sandboxed `pi` cannot be expressed, as for `--worker pi`.
+            ("model = \"pi/a\"\nstrength = \"light\"", "pi/a"),
+        ] {
+            let config = format!("[[workers.models]]\n{entry}\n");
+            let (_dir, factory, p) = auto(&config, &["claude", "pi"]);
+            let error = factory.prepare(&p, context()).await.err().unwrap();
+            assert_eq!(error.code, ErrorCode::InvalidConfig);
+            assert!(error.message.contains(says), "{says}: {}", error.message);
+        }
+        let (_dir, factory, p) = auto(&format!("{MODELS}{MODELS}"), &["agy"]);
+        let error = factory.prepare(&p, context()).await.err().unwrap();
+        assert!(error.message.contains("listed twice"), "{}", error.message);
     }
 
     #[tokio::test]

@@ -446,6 +446,10 @@ Before the first worker starts:
 4. the decision is persisted as `JOB_ROUTED` with each probability and threshold, so "why didn't
    the documentation check run?" is answerable.
 
+A `--worker auto` run with models of several strengths asks one more question in the same request,
+how demanding the job is, and policy picks the coding model from the operator's list by the answer
+([04-workers.md §14](04-workers.md)).
+
 Routing chooses *which checks participate*. It never chooses the directive. A routing failure
 (model error) activates only the global responsibilities and records the degradation.
 

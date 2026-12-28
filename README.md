@@ -124,12 +124,12 @@ aftman run [OPTIONS] --repo <REPO> (--job <TEXT> | --job-file <PATH>)
 
 | Option | Meaning |
 | --- | --- |
-| `--worker <name>` | `simulated` (default), `pi`, `agy`, `claude`, `generic`, or `herdr:pane` |
+| `--worker <name>` | `simulated` (default), `pi`, `agy`, `claude`, `generic`, `herdr:pane`, or `auto` (choose from `[[workers.models]]` by how demanding the job is) |
 | `--kind <agent>` | required with `--worker herdr:pane`; the herdr agent kind, e.g. `claude` |
 | `--cmd <template>` | argv template for `--worker generic`; placeholders `{mission_file}`, `{repo}`, `{model}`, `{mission}` |
 | `--permissions <mode>` | `sandboxed` (default), `auto-approve`, `interactive` (only on `herdr:pane`) |
 | `--external-sandbox` | assert isolation comes from a container/VM/throwaway checkout; required to make `sandboxed` honest for `pi` |
-| `--model <name>` | model requested from the decision provider |
+| `--model <name>` | model the worker is started with |
 | `--effort <level>` | reasoning effort where the backend accepts one |
 | `--steer` | prefer a live-input mode where one exists (`pi --mode rpc`); gated by `doctor --probe-workers` |
 | `--verify <policy>` | `when-asked` (default), `always`, or `never` independent verification |
@@ -239,6 +239,15 @@ resume_on_retry = false            # read; --resume-on-retry turns it on for one
 [workers.claude.allowed_tools]      # read; operator allowlist per canonical repo path
 # "/home/me/project" = ["Bash(python3 -m unittest:*)"]
 
+# The coding models `--worker auto` may choose from, in order of preference.
+# [[workers.models]]
+# model = "claude/claude-haiku-5-5"   # <backend>/<model>: pi, agy or claude
+# strength = "light"                  # light | standard | strong
+# effort = "low"                      # optional
+# [[workers.models]]
+# model = "claude/claude-opus-5-6"
+# strength = "strong"
+
 [ensemble]
 enabled = false                     # read; --ensemble turns it on for one run
 uncertainty_margin = 0.15
@@ -294,6 +303,10 @@ prints up to 16 models per system, and checks the shortlist against it without s
 Each assessment/usage entry records the model that actually answered, and `aftman decisions` shows
 which candidates were passed over and why. The shortlist is explicit
 operator configuration: aftman does not auto-discover credentials or rank models by strength.
+
+`--worker auto` does the same for the coding model: you list the models and say how strong each is,
+aftman matches the job to a strength, and it moves to the next model when one is out of credit or
+unavailable. See [docs/04-workers.md §14](docs/04-workers.md).
 
 Command evidence providers live in `$XDG_CONFIG_HOME/aftman/evidence.toml` (or
 `~/.config/aftman/evidence.toml`); they run with the same scrubbed environment and bounds as

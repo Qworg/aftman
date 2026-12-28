@@ -324,6 +324,10 @@ pub struct WorkerRecord {
     /// field existed decodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<RetryContinuity>,
+    /// Which shortlisted model it ran on, `<backend>/<model>` (`--worker auto`,
+    /// [`crate::shortlist`]). `None` when the operator named the worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<String>,
 }
 
 /// How a retry's coding worker began (`docs/04-workers.md` §2.1).
@@ -371,6 +375,8 @@ pub enum FreshStart {
     PreviousWasVerifier,
     /// The worker the retry replaces ran on another backend.
     DifferentBackend,
+    /// The worker the retry replaces ran on another model of the shortlist.
+    DifferentModel,
     /// The worker the retry replaces reported no session id that may be handed back.
     NoSessionId,
 }
@@ -385,6 +391,7 @@ impl FreshStart {
             Self::NoPreviousWorker => "no_previous_worker",
             Self::PreviousWasVerifier => "previous_was_verifier",
             Self::DifferentBackend => "different_backend",
+            Self::DifferentModel => "different_model",
             Self::NoSessionId => "no_session_id",
         }
     }
@@ -398,6 +405,7 @@ impl FreshStart {
             Self::NoPreviousWorker => "no earlier worker",
             Self::PreviousWasVerifier => "the previous worker was a verifier",
             Self::DifferentBackend => "the previous worker ran on another backend",
+            Self::DifferentModel => "the previous worker ran on another model",
             Self::NoSessionId => "the previous worker reported no session id",
         }
     }
@@ -430,6 +438,7 @@ impl WorkerRecord {
             artifact_ref: None,
             supports_steering,
             resume: None,
+            candidate: None,
         }
     }
 

@@ -40,6 +40,7 @@ pub mod policy;
 pub mod responsibility;
 pub mod routing;
 pub mod run;
+pub mod shortlist;
 pub mod testing;
 pub mod timefmt;
 pub mod worker;

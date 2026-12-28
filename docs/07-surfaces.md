@@ -264,9 +264,13 @@ including inside a herdr pane, with no herdr awareness at all.
   turn saying why rather than the mission again ([04-workers.md §2.1](04-workers.md)). **Off by
   default.** The flag turns it on for one run and never turns the file's setting off. `[workers]`
   is `deny_unknown_fields`: a misspelt key refuses the run (`invalid_config`) and makes `doctor`
-  say NOT READY, rather than run without the setting; only `resume_on_retry` is read today. The
+  say NOT READY, rather than run without the setting. The
   run records it in `RUN_CREATED`'s `launch` as `resume_on_retry` — `off`, `on`, or `on (this
   backend cannot resume)` — and `aftman doctor` prints the setting under `retries`.
+- **`--worker auto`** (protocol `worker: "auto"`): the coding model is chosen from the operator's
+  `[[workers.models]]` by how demanding the job is, and changes when one is out of credit
+  ([04-workers.md §14](04-workers.md)). `launch` records `worker: auto` and the list as
+  `worker_models`; `aftman decisions` prints each choice; `aftman doctor` prints the list.
 - **Read-only commands** (`ls`, `show`, `decisions`, `logs`) go through the daemon, starting it if
   needed. With `--no-daemon` they read the store directly and never start anything; `logs -f` is an
   error there (a `--no-daemon` run's own terminal is its live view).

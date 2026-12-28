@@ -669,6 +669,22 @@ async fn escalation_timeout_ends_a_parked_run_as_needs_human() -> TestResult {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_escalation_timeout_past_the_end_of_the_clock_never_expires() -> TestResult {
+    let mut options = Options::new(Mode::Working);
+    options.tweak = Box::new(|c| c.escalation_timeout = Some(Duration::from_secs(u64::MAX)));
+    let mut fx = launch(options).await?;
+    fx.worker_running().await;
+    until("a first assessment", || fx.model.calls() > 0).await;
+    fx.model.set(Mode::Escalate);
+    fx.needs_human(1).await?;
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    assert!(!fx.task.is_finished(), "still waiting");
+    fx.control.cancel("done").await?;
+    assert_eq!(fx.finish().await?.status, FactoryStatus::Cancelled);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn cancel_works_while_waiting_for_a_human() -> TestResult {
     let mut fx = launch(Options::new(Mode::Working)).await?;
     fx.worker_running().await;

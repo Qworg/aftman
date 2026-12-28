@@ -276,7 +276,7 @@ struct Loop {
     evidence_outcomes: Vec<EvidenceOutcome>,
     before_finish_ran: bool,
     /// Wall-clock time the current human wait began.
-    wait_started: Option<OffsetDateTime>,
+    wait_started: Option<tokio::time::Instant>,
     /// A worker completed while the run waited for a human, so its
     /// `WorkerCompleted` evidence providers have not run yet.
     completed_while_waiting: bool,
@@ -919,7 +919,7 @@ impl FactoryRuntime {
             // cycles, no model calls, no skipped-cycle events. Only a control message,
             // a worker finishing, or buffered output to flush wakes the loop.
             if state.status == FactoryStatus::NeedsHuman {
-                ls.wait_started.get_or_insert_with(|| self.now());
+                ls.wait_started.get_or_insert_with(|| self.instant());
                 self.wait_for_human(state, &job, ls, &mut control).await?;
                 continue;
             }
@@ -1421,7 +1421,7 @@ impl FactoryRuntime {
             if state.status == FactoryStatus::NeedsHuman {
                 // Time from here until an answer does not count against the overall
                 // timeout (only meaningful with a control channel attached).
-                ls.wait_started.get_or_insert_with(|| self.now());
+                ls.wait_started.get_or_insert_with(|| self.instant());
             }
             self.snapshot(state).await?;
 
@@ -1491,12 +1491,8 @@ impl FactoryRuntime {
         false
     }
 
-    /// A terminal status, or `None` to keep supervising.
-    ///
-    /// Without a channel a human can answer through, `NeedsHuman` ends the run: nobody
-    /// can answer, so the run stops with the question recorded rather than proceeding
-    /// on a guess. With one attached it is a wait state and the run keeps going. (A
-    /// cancel-only channel, `RunControl::channel_without_human`, is not one.)
+    /// Whether a run waiting for a person has waited as long as it was allowed to. Elapsed
+    /// time, not wall-clock: a clock that is set must not end the wait, or prolong it.
     fn escalation_timed_out(&self, state: &RunState, ls: &Loop) -> bool {
         if state.status != FactoryStatus::NeedsHuman {
             return false;
@@ -1505,10 +1501,7 @@ impl FactoryRuntime {
         else {
             return false;
         };
-        let Ok(limit) = time::Duration::try_from(limit) else {
-            return false;
-        };
-        self.now() - started >= limit
+        self.instant().saturating_duration_since(started) >= limit
     }
 
     /// When a parked `NeedsHuman` run's escalation timeout expires, for the wait loop.
@@ -1516,15 +1509,9 @@ impl FactoryRuntime {
         if state.status != FactoryStatus::NeedsHuman {
             return None;
         }
-        let limit = time::Duration::try_from(self.deps.config.escalation_timeout?).ok()?;
-        let started = ls.wait_started?;
-        let remaining = limit - (self.now() - started);
-        if remaining <= time::Duration::ZERO {
-            return Some(self.instant());
-        }
-        Duration::try_from(remaining)
-            .ok()
-            .map(|d| self.instant() + d)
+        // `None` for a limit past the end of the clock: it never expires.
+        ls.wait_started?
+            .checked_add(self.deps.config.escalation_timeout?)
     }
 
     fn terminal_status(&self, state: &RunState, has_control: bool) -> Option<FactoryStatus> {
@@ -1538,6 +1525,12 @@ impl FactoryRuntime {
     }
 
     // ---- control plane ------------------------------------------------------
+    /// A terminal status, or `None` to keep supervising.
+    ///
+    /// Without a channel a human can answer through, `NeedsHuman` ends the run: nobody
+    /// can answer, so the run stops with the question recorded rather than proceeding
+    /// on a guess. With one attached it is a wait state and the run keeps going. (A
+    /// cancel-only channel, `RunControl::channel_without_human`, is not one.)
 
     /// Apply every control message already queued, without waiting for more.
     async fn drain_control(
@@ -1997,12 +1990,13 @@ impl FactoryRuntime {
     /// Add the time since the current human wait began to the run's account.
     fn end_human_wait(&self, state: &mut RunState, ls: &mut Loop) {
         if let Some(started) = ls.wait_started.take() {
-            let waited = (self.now() - started)
-                .whole_milliseconds()
-                .clamp(0, i128::from(u64::MAX));
+            let waited = self
+                .instant()
+                .saturating_duration_since(started)
+                .as_millis();
             state.human_wait_ms = state
                 .human_wait_ms
-                .saturating_add(u64::try_from(waited).unwrap_or(0));
+                .saturating_add(u64::try_from(waited).unwrap_or(u64::MAX));
         }
     }
 

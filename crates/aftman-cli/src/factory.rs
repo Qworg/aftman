@@ -396,6 +396,21 @@ impl CliFactory {
             ));
         }
 
+        // A variable the configuration names as a decision model's key is a supervisor
+        // credential whatever it is called (`docs/08-security.md` §2.2).
+        let source = self
+            .inputs
+            .config_source()
+            .map_err(|e| config_error(e.to_string()))?;
+        for name in aftman_jev::credential_env_names(source.as_deref()) {
+            if params.env.contains_key(&name) {
+                return Err(config_error(format!(
+                    "--pass-env {name}: config.toml names it as a decision model's key, and \
+                     the supervisor's credentials are never given to a worker"
+                )));
+            }
+        }
+
         let mut config = run_config(params)?;
         let worker_settings = load_workers_from(self.inputs.config_file.as_deref())
             .map_err(|e| config_error(e.to_string()))?;
@@ -1135,6 +1150,26 @@ mod tests {
             .await
             .err()
             .map(|e| e.code)
+    }
+
+    #[tokio::test]
+    async fn a_key_named_in_the_configuration_is_never_forwarded_to_a_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[jev.systems.one]\napi_key_env = \"MY_MODEL_KEY\"\n").unwrap();
+        let inputs = FactoryInputs {
+            config_file: Some(path),
+            ..FactoryInputs::empty()
+        };
+        let (_state, factory) = factory_with(inputs, Mode::Embedded);
+        let mut p = params(dir.path());
+        p.env.insert("OTHER".into(), "fine".into());
+        assert_eq!(code(&factory, &p).await, None);
+        p.env.insert("MY_MODEL_KEY".into(), "sk-secret".into());
+        let error = factory.prepare(&p, context()).await.err().unwrap();
+        assert_eq!(error.code, ErrorCode::InvalidConfig);
+        assert!(error.message.contains("MY_MODEL_KEY"), "{}", error.message);
+        assert!(!error.message.contains("sk-secret"), "{}", error.message);
     }
 
     #[tokio::test]

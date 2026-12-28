@@ -4407,6 +4407,7 @@ mod tests {
             events: Vec::new(),
             prior: None,
             counters: Counters::default(),
+            failed_evidence: Vec::new(),
             evidence: Default::default(),
             activity: None,
             observation_note: None,

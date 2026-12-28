@@ -266,6 +266,11 @@ impl ObservationBuilder {
                 }),
             counters,
             evidence: evidence_map,
+            failed_evidence: evidence
+                .iter()
+                .filter(|outcome| !outcome.success)
+                .map(aftman_core::evidence::EvidenceOutcome::evidence_key)
+                .collect(),
             output: Self::output_excerpt(active, self.caps.head_chars, self.caps.tail_chars),
             activity: Self::activity_excerpt(active),
             observation_note,

@@ -396,6 +396,7 @@ fn observation() -> Observation {
         events: Vec::new(),
         prior: None,
         counters: Counters::default(),
+        failed_evidence: Vec::new(),
         evidence: BTreeMap::new(),
         output: None,
         activity: None,

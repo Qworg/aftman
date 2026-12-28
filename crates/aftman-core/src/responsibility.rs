@@ -389,6 +389,7 @@ pub fn is_in_band(input: &PolicyInput<'_>, key: &CheckKey) -> bool {
 /// as `docs/05-responsibilities.md` §1 and §6.3.
 pub mod builtin {
     use super::{Check, Responsibility, Routing};
+    use crate::activity::VerifierVerdict;
     use crate::assessment::Resolution;
     use crate::directive::{Directive, Proposal, Stakes, SteerKind, priority};
     use crate::ids::{CheckId, CheckKey, ResponsibilityId, RuleId};
@@ -720,10 +721,11 @@ pub mod builtin {
             // failing verdict, and the unresolved-uncertainty invariant still holds an
             // in-band or contested tests_sufficient.
             //
-            // A verifier does not stand in for a *failed* test run: when an observed test
-            // summary reports a failure, error or mixture, `tests_sufficient` has to hold
-            // on its own (and the verifier's report still reaches the next assessment).
-            // The stand-in is for a repository with no tests to run, not for red tests.
+            // It does not stand in against evidence that the work is bad: a test summary with
+            // a failure, an evidence command that failed, or the verifier's own `fail`. (A
+            // verifier with no structured verdict said neither; its report is left to
+            // `ready_to_finish`.) Passing tests do not refuse it: that would hold a worker
+            // that ran its tests to more than one that ran none.
             let verification_completed = input.counters.verifier_completed;
             let verification_resolved = verification_completed
                 || input.check_lt(
@@ -748,8 +750,19 @@ pub mod builtin {
                     result.status,
                     TestStatus::Failed | TestStatus::Errored | TestStatus::Mixed
                 )
-            }) || refresh_failed;
-            let tests_resolved = tests || (verification_completed && !tests_failing);
+            });
+            let verdict_fails = input
+                .observation
+                .activity
+                .as_ref()
+                .and_then(|activity| activity.evidence_result.as_ref())
+                .is_some_and(|result| result.verdict == VerifierVerdict::Fail);
+            let stands_in = verification_completed
+                && !tests_failing
+                && input.observation.failed_evidence.is_empty()
+                && !refresh_failed
+                && !verdict_fails;
+            let tests_resolved = tests || stands_in;
 
             if ready && requirements && tests_resolved && verification_resolved {
                 return vec![proposal(

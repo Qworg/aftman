@@ -388,6 +388,12 @@ pub struct Observation {
     pub counters: Counters,
     /// Results of command evidence providers, keyed by provider id.
     pub evidence: BTreeMap<String, String>,
+    /// The command evidence providers whose latest run failed or could not start.
+    ///
+    /// For policy only: a model is shown the command's output, in `evidence`. Not part of the
+    /// model's state or of the content digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_evidence: Vec<String>,
     /// Bounded head and tail of the most recent worker's output.
     ///
     /// `None` when no worker has run yet.
@@ -950,6 +956,7 @@ mod tests {
                 elapsed_secs: 40,
                 ..Counters::default()
             },
+            failed_evidence: Vec::new(),
             evidence: BTreeMap::new(),
             output: None,
             activity: None,
@@ -1178,6 +1185,7 @@ mod worker_evidence_tests {
             events: Vec::new(),
             prior: None,
             counters: Counters::default(),
+            failed_evidence: Vec::new(),
             evidence: Default::default(),
             activity: None,
             observation_note: None,

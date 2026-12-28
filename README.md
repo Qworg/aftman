@@ -44,7 +44,10 @@ The repository is a Rust workspace at version `0.1.0` (Rust **1.95** minimum):
   against a free-form job; bounded observations; deterministic policy over Jev's probabilities;
   append-only, replayable event logs; restart recovery; cancellation and worker termination.
 - **Decision model client** (`aftman-jev`): the only crate that knows Jev's wire contract,
-  request budgeting, retries, redaction, and usage accounting.
+  request budgeting, retries, redaction, and usage accounting. It also runs the generic model
+  pool: configured provider systems/accounts, an operator-chosen ordered model shortlist,
+  cross-system fallback on availability errors, per-system model listing, and `aftman doctor
+  --models`.
 - **Workers** (`aftman-workers`): `pi`, `agy`, `claude`, `generic`, `simulated`, and **`herdr:pane`**
   (drive an agent in a sibling herdr pane, with real steering, `blocked` escalation, and clean
   fallback to a subprocess when `HERDR_ENV` is unset). Structured stream decoding, live steering
@@ -89,6 +92,8 @@ Run a real supervised job. The default is through a daemon, started automaticall
 # Jev credentials: environment or ~/.config/aftman/.env (repository .env files are never loaded)
 export TYPESAFE_API_KEY="..."
 # export TYPESAFE_BASE_URL="https://api.typesafe.ai"    # or a loopback URL
+# Multiple systems/accounts live in [jev] in ~/.config/aftman/config.toml (see Configuration).
+aftman doctor --repo ./some-repo --models           # preflight + configured systems' model listings (no tokens)
 aftman doctor --repo ./some-repo --probe             # preflight + one billable Jev question
 aftman run --repo ./some-repo --job "Add retries with backoff and tests" --worker pi
 ```
@@ -274,13 +279,19 @@ settings live in the environment or `~/.config/aftman/.env` (environment wins):
 | `HERDR_ENV`, `HERDR_PANE_ID`, `HERDR_WORKSPACE_ID`, `HERDR_TAB_ID`, `HERDR_SOCKET_PATH` | herdr session context, forwarded when present |
 
 If Jev's primary model runs out of credits or is unavailable, use `[jev].candidates` to give an
-ordered list across configured systems (or `AFTMAN_JEV_MODELS=primary,backup,...` for one legacy
-system). A candidate on a system whose credential is missing is skipped; fallback happens on
-credit/quota (402), auth, rate-limit, transport, timeout, or server errors, never on malformed
-answers. `aftman doctor` prints the systems/candidates and `aftman doctor --models` queries each
-configured system's `GET /v1/models` listing and checks the shortlist against it without spending
-tokens. Each assessment/usage entry records the model that actually answered. Model-strength
-routing and a full account/system discovery UI are tracked in #47.
+ordered shortlist across configured systems (or `AFTMAN_JEV_MODELS=primary,backup,...` for one
+legacy system). Each candidate is `<system>/<model>`; up to 16 systems and 16 candidates are
+accepted, duplicate candidates are dropped, and order is the fallback order. A system whose
+credential (`api_key_env`) is missing is not callable and is skipped in the call chain; fallback
+happens on credit/quota (402), auth, rate-limit, transport, timeout, or server errors, never on
+malformed/missing/invalid answers. The engine remembers the first candidate that answers for the
+rest of the run, so later assessments do not keep hitting a known-exhausted model.
+
+`aftman doctor` prints the systems, candidates, and credential sources without printing secret
+values; `aftman doctor --models` queries each configured system's `GET /v1/models` listing,
+prints up to 16 models per system, and checks the shortlist against it without spending tokens.
+Each assessment/usage entry records the model that actually answered. The shortlist is explicit
+operator configuration: aftman does not auto-discover credentials or rank models by strength.
 
 Command evidence providers live in `$XDG_CONFIG_HOME/aftman/evidence.toml` (or
 `~/.config/aftman/evidence.toml`); they run with the same scrubbed environment and bounds as
@@ -292,6 +303,7 @@ definitions can be overridden with `AFTMAN_RESPONSIBILITIES_DIR`; see
 
 ```bash
 aftman doctor --repo /path/to/repo     # provider resolved, CLI versions/--help flags, repo observable, config valid
+aftman doctor --models                 # list each configured system's models; check candidate shortlist (no tokens)
 aftman doctor --probe                  # one billable Jev question: reachability + latency
 aftman doctor --probe-workers          # one trivial turn per installed CLI, decoded with the real stream decoder
 ```
@@ -299,7 +311,8 @@ aftman doctor --probe-workers          # one trivial turn per installed CLI, dec
 `doctor` re-derives the flag list from the argv each backend actually builds, so CLI drift is
 reported before a run; `--probe-workers` also verifies `pi --mode rpc` before `--steer` is unlocked
 on that machine; `--models` queries each configured provider system's model listing and checks the
-chosen shortlist without spending tokens. The full protocol, evidence recording steps, and pass criteria are in
+chosen shortlist without spending tokens. A bad `[jev]` table is reported without hiding the rest
+of the preflight. The full protocol, evidence recording steps, and pass criteria are in
 [docs/10-live-validation.md](docs/10-live-validation.md).
 
 ## Web UI and remote access

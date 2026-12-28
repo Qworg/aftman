@@ -891,7 +891,24 @@ esac
             std::fs::write(dir.join(name), text)?;
         }
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
-        Ok(path)
+        // Another test starting a process in this moment inherits the handle this was written
+        // through, and until it execs, running the script is `ETXTBSY`. Wait that out here.
+        for _ in 0..500 {
+            match std::process::Command::new(&path)
+                .env("FAKE_HERDR_DIR", dir)
+                .output()
+            {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(e),
+                Ok(_) => {
+                    std::fs::remove_file(dir.join("invocations"))?;
+                    return Ok(path);
+                }
+            }
+        }
+        Err(std::io::ErrorKind::ExecutableFileBusy.into())
     }
 
     fn ctx(

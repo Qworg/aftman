@@ -143,6 +143,10 @@ struct WorkersFile {
 pub struct FactoryInputs {
     /// The provider-related environment values (`aftman_jev::snapshot_env`).
     pub provider_env: BTreeMap<String, String>,
+    /// Look up any other variable in this process's environment when it is asked for: the
+    /// key variables `config.toml` names, which can change after this was built. False in a
+    /// test, which must not depend on the machine it runs on.
+    pub process_env: bool,
     /// The provider `.env` file, re-read on every run (so editing it needs no restart).
     pub env_file: Option<PathBuf>,
     /// A directory of responsibility definition overrides.
@@ -181,6 +185,7 @@ impl FactoryInputs {
             .map(absolute);
         Self {
             provider_env: aftman_jev::snapshot_env(&env),
+            process_env: true,
             env_file: aftman_jev::default_env_file_with(&env).map(absolute),
             responsibilities_dir: env(RESPONSIBILITIES_DIR_ENV)
                 .map(PathBuf::from)
@@ -194,7 +199,12 @@ impl FactoryInputs {
     }
 
     fn lookup(&self) -> impl Fn(&str) -> Option<String> + '_ {
-        |key| self.provider_env.get(key).cloned()
+        |key| {
+            self.provider_env
+                .get(key)
+                .cloned()
+                .or_else(|| self.process_env.then(|| std::env::var(key).ok()).flatten())
+        }
     }
 
     fn env_file_map(&self) -> Option<BTreeMap<String, String>> {
@@ -215,10 +225,7 @@ impl FactoryInputs {
         context
     }
 
-    /// The provider settings as resolved from these inputs (holds the key: never print).
-    ///
-    /// # Errors
-    /// Settings that do not resolve.
+    /// The text of `config.toml`, when there is one.
     fn config_source(&self) -> Result<Option<String>, aftman_jev::SettingsError> {
         let Some(path) = &self.config_file else {
             return Ok(None);
@@ -247,6 +254,10 @@ impl FactoryInputs {
         )
     }
 
+    /// The provider settings as resolved from these inputs (holds the key: never print).
+    ///
+    /// # Errors
+    /// Settings that do not resolve.
     pub fn settings(&self) -> Result<aftman_jev::JevSettings, aftman_jev::SettingsError> {
         Ok(self.pool_settings()?.primary_settings())
     }

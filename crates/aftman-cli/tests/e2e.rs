@@ -1122,6 +1122,19 @@ api_key_env = "OPENROUTER_API_KEY"
     );
     assert!(!out.all().contains("super-secret-value"), "{}", out.all());
 
+    // A key under any name the configuration gives, exported rather than in `.env`.
+    let out = sb.run_with(&["doctor"], |command| {
+        command.env("OPENROUTER_API_KEY", "super-secret-value");
+    });
+    assert!(
+        out.stdout
+            .contains("openrouter (https://openrouter.ai/api, credential in environment)"),
+        "{}",
+        out.stdout
+    );
+    assert!(!out.stdout.contains("NOT CONFIGURED"), "{}", out.stdout);
+    assert!(!out.all().contains("super-secret-value"), "{}", out.all());
+
     std::fs::write(config.join("config.toml"), "[jev]\nunknown = true\n").expect("config");
     let bad = sb.run(&["doctor"]);
     assert!(bad.stdout.contains("INVALID     [jev]:"), "{}", bad.stdout);

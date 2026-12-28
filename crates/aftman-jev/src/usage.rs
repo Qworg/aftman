@@ -35,6 +35,10 @@ pub struct UsageEntry {
     pub model: String,
     /// The model that was asked for, which may be an alias.
     pub requested_model: String,
+    /// The configured system it was asked on (`[jev.systems.<name>]`). Defaulted, so a line
+    /// from before systems were recorded decodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,6 +75,7 @@ impl UsageEntry {
             purpose,
             model: reported_model.into(),
             requested_model: requested_model.into(),
+            system: None,
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
             latency_ms: 0,
@@ -80,6 +85,12 @@ impl UsageEntry {
             measurements: BTreeMap::new(),
             error: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_system(mut self, system: Option<String>) -> Self {
+        self.system = system;
+        self
     }
 
     #[must_use]

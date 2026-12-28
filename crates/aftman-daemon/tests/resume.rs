@@ -117,6 +117,7 @@ impl DecisionModel for StuckFirst {
             usage: Usage::default(),
             request_id: None,
             attempts: 1,
+            route: None,
         })
     }
 }

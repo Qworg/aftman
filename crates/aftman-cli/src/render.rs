@@ -502,6 +502,40 @@ pub fn decision_lines(events: &[EventEnvelope]) -> Vec<String> {
                     }
                 }
             }
+            EventKind::AssessmentCompleted | EventKind::JobRouted => {
+                // Said only when it was not simply the first choice that answered.
+                let requests = event.payload["requests"].as_array();
+                let routes = requests
+                    .into_iter()
+                    .flatten()
+                    .map(|request| &request["route"])
+                    .chain(std::iter::once(&event.payload["route"]))
+                    .filter_map(|route| {
+                        serde_json::from_value::<aftman_core::model::ModelRoute>(route.clone()).ok()
+                    })
+                    .filter(|route| !route.passed_over.is_empty());
+                let mut said = Vec::new();
+                for route in routes {
+                    let over: Vec<String> = route
+                        .passed_over
+                        .iter()
+                        .map(|over| {
+                            let resting = if over.resting { ", resting" } else { "" };
+                            format!("{} ({}{resting})", over.candidate, over.reason)
+                        })
+                        .collect();
+                    let line = format!(
+                        "[{:>4}] decision model {}: passed over {}",
+                        event.seq.get(),
+                        route.candidate,
+                        over.join(", ")
+                    );
+                    if !said.contains(&line) {
+                        said.push(line);
+                    }
+                }
+                out.extend(said);
+            }
             EventKind::EnsembleResolved => {
                 let unresolved = event.payload["unresolved"].as_array().map_or(0, Vec::len);
                 out.push(format!(

@@ -101,6 +101,7 @@ impl DecisionModel for UncertainModel {
             answers,
             request_id: None,
             attempts: 1,
+            route: None,
         })
     }
 }

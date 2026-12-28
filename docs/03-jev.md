@@ -60,10 +60,8 @@ Set the matching key and URL together. Never include `/v1` or the full endpoint 
 `AFTMAN_JEV_MODELS` is an ordered list within that one provider, e.g.
 `AFTMAN_JEV_MODELS=jev-strong,jev-latest`. Entries are trimmed and de-duplicated, at most 16
 models of at most 128 characters each. The first is the primary; later entries are tried only on
-credit/quota, authentication, rate-limit, transport, timeout, or server failures (see §4). The
-client remembers the first model that answers for the rest of the run, so later assessments do
-not keep hitting a model known to be out of credit. Malformed/missing/invalid answers never
-trigger fallback. The assessment and usage log record the model that actually answered.
+credit/quota, authentication, rate-limit, transport, timeout, or server failures, with the same
+rests as any pool (see §4). Malformed/missing/invalid answers never trigger fallback. The assessment and usage log record the model that actually answered.
 
 **The base URL must be `https://…` or loopback.** Aftman refuses to start with a cleartext
 non-loopback base URL, because the very next request would put `Authorization: Bearer
@@ -212,12 +210,28 @@ Error body message extraction follows the provider's shapes in order: `error` (s
 With `[jev].candidates` (or legacy `AFTMAN_JEV_MODELS`), a failed candidate is followed by the
 next listed candidate for the same request on `CreditExhausted` (402), `Auth` (401/403),
 `RateLimited`, `Server`, `Timeout`, or `Transport`. A candidate on a system with no credential is
-skipped. The active index only moves forward for the lifetime of the engine (one run); each
-candidate gets the same bounded retry policy, and a request that finds every remaining candidate
-unavailable returns the last error to the runtime. `Malformed`, `MissingAnswer`, `InvalidAnswer`,
+skipped. Each candidate gets the same bounded retry policy, and a request that finds every
+candidate unavailable returns the last error to the runtime.
+
+A candidate that fails this way is **rested**, not ruled out: 60 seconds for a failure that usually
+passes (`RateLimited`, or its `retry-after` when longer, `Server`, `Timeout`, `Transport`), 10
+minutes for one somebody has to fix (`CreditExhausted`, `Auth`). While it rests it is asked only
+after every other candidate has failed; afterwards the operator's order applies again. So a known-
+exhausted model is not asked on every assessment, one bad minute does not move the rest of a run
+to its backup, and a broken backup cannot strand a run whose first choice has recovered.
+ `Malformed`, `MissingAnswer`, `InvalidAnswer`,
 `BadRequest`, `Endpoint`, and `BudgetExceeded` are contract/local failures and are never masked by
-switching models. Each attempt is recorded in the usage log with its requested model; the reported
-model from the successful response is kept on the assessment. `aftman doctor --models` lists each
+switching models. Each attempt is recorded in the usage log with its system and requested model; the
+reported model from the successful response is kept on the assessment.
+
+**Which model, and why.** Every answer carries a `route`: the `candidate` that answered
+(`<system>/<model>`) and `passed_over`, the candidates ahead of it (and any that failed on this
+request), each with a `reason` (the error code, or `no_credential`) and `resting: true` when it was
+not asked because of an earlier failure. It is recorded per request in `ASSESSMENT_COMPLETED`
+(`requests[].route`) and in `JOB_ROUTED` (`route`), and `aftman decisions` prints it whenever
+something was passed over. It is absent for a model with no alternatives to explain (simulated,
+scripted, recorded).
+ `aftman doctor --models` lists each
 configured system's available models and candidate matches without spending tokens.
 
 **On any model error the runtime does not guess.** It records the failure and applies
@@ -355,7 +369,7 @@ Every request appends one line to `$XDG_STATE_HOME/aftman/jev-usage.jsonl`:
 
 ```jsonc
 {"at":"2026-01-01T00:00:00Z","run_id":"0193...","assessment_seq":7,
- "purpose":"assessment","model":"jev-2025-xx-xx","requested_model":"jev-latest",
+ "purpose":"assessment","model":"jev-2025-xx-xx","requested_model":"jev-latest","system":"typesafe",
  "input_tokens":8123,"output_tokens":96,"latency_ms":412,"attempts":1,
  "request_id":"...","budget":{"compacted":true,"measurements":{...}}}
 ```
@@ -417,6 +431,7 @@ pub struct ModelAnswers {
     pub request_id: Option<String>,
     pub attempts: u32,
     pub compacted: bool,
+    pub route: Option<ModelRoute>,      // which candidate answered, and why (§4)
 }
 ```
 

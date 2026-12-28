@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::definitions::DefinitionSet;
 use crate::error::ModelError;
 use crate::ids::{CheckKey, ResponsibilityId};
-use crate::model::{AskContext, Budget, DecisionModel, Question};
+use crate::model::{AskContext, Budget, DecisionModel, ModelRoute, Question};
 
 /// The suffix that turns a responsibility id into its routing question key.
 pub const ROUTING_SUFFIX: &str = "routing";
@@ -55,6 +55,9 @@ pub struct RoutingOutcome {
     /// so "why didn't the documentation check run?" has an answer.
     pub decisions: Vec<RoutingDecision>,
     pub model: Option<String>,
+    /// Which configured model answered, and why it was that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<ModelRoute>,
     /// True when the model could not be asked. The globals still run.
     pub degraded: bool,
 }
@@ -71,6 +74,7 @@ impl RoutingOutcome {
                 .collect(),
             decisions: Vec::new(),
             model: None,
+            route: None,
             degraded: false,
         }
     }
@@ -161,6 +165,7 @@ pub fn resolve(
         activated,
         decisions,
         model,
+        route: None,
         degraded,
     }
 }
@@ -186,12 +191,15 @@ pub async fn route(
         .ask(context, &routing_state(job_prompt), &questions, budget)
         .await
     {
-        Ok(answers) => resolve(
-            definitions,
-            Some(&answers.answers),
-            Some(answers.model),
-            false,
-        ),
+        Ok(answers) => RoutingOutcome {
+            route: answers.route,
+            ..resolve(
+                definitions,
+                Some(&answers.answers),
+                Some(answers.model),
+                false,
+            )
+        },
         Err(error) => {
             tracing::warn!(
                 code = error.code(),

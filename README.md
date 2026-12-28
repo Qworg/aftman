@@ -285,13 +285,14 @@ legacy system). Each candidate is `<system>/<model>`; up to 16 systems and 16 ca
 accepted, duplicate candidates are dropped, and order is the fallback order. A system whose
 credential (`api_key_env`) is missing is not callable and is skipped in the call chain; fallback
 happens on credit/quota (402), auth, rate-limit, transport, timeout, or server errors, never on
-malformed/missing/invalid answers. The engine remembers the first candidate that answers for the
-rest of the run, so later assessments do not keep hitting a known-exhausted model.
+malformed/missing/invalid answers. A failed candidate rests (a minute for an outage or rate limit,
+ten for no credit or a refused key) while the next one answers, then your order applies again.
 
 `aftman doctor` prints the systems, candidates, and credential sources without printing secret
 values; `aftman doctor --models` queries each configured system's `GET /v1/models` listing,
 prints up to 16 models per system, and checks the shortlist against it without spending tokens.
-Each assessment/usage entry records the model that actually answered. The shortlist is explicit
+Each assessment/usage entry records the model that actually answered, and `aftman decisions` shows
+which candidates were passed over and why. The shortlist is explicit
 operator configuration: aftman does not auto-discover credentials or rank models by strength.
 
 Command evidence providers live in `$XDG_CONFIG_HOME/aftman/evidence.toml` (or

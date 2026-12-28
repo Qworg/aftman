@@ -130,6 +130,31 @@ pub struct ModelInfo {
     pub release_date: String,
 }
 
+/// Which configured model answered, and why it was the one asked.
+///
+/// A model chooses nothing here: the order is the operator's, and the reasons are what
+/// happened to the candidates before this one (`docs/03-jev.md` §4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRoute {
+    /// `<system>/<model>`, as the operator configured it.
+    pub candidate: String,
+    /// The candidates ahead of it, and any that failed on this request, in the operator's
+    /// order, each with why it did not answer. Empty when the first choice did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passed_over: Vec<PassedOver>,
+}
+
+/// One candidate that did not answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassedOver {
+    pub candidate: String,
+    /// A [`ModelError::code`](crate::error::ModelError::code), or `no_credential`.
+    pub reason: String,
+    /// It failed on an earlier request and is being rested, so this one did not ask it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resting: bool,
+}
+
 /// A validated set of answers, plus what it cost.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelAnswers {
@@ -140,6 +165,10 @@ pub struct ModelAnswers {
     pub request_id: Option<String>,
     /// How many transport attempts this took, including retries.
     pub attempts: u32,
+    /// Which of several configured models this was. `None` where there is no choice to
+    /// explain (a simulated, scripted or recorded model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<ModelRoute>,
 }
 
 /// Byte budgets for the evidence sent to a model.

@@ -804,6 +804,9 @@ impl FactoryRuntime {
         if let Some(model) = &routing_outcome.model {
             routing_payload["model"] = json!(model);
         }
+        if let Some(route) = &routing_outcome.route {
+            routing_payload["route"] = json!(route);
+        }
         self.emit(state, EventKind::JobRouted, routing_payload)
             .await?;
 
@@ -1115,6 +1118,7 @@ impl FactoryRuntime {
                             answers: answers.clone(),
                             request_id: None,
                             attempts: 1,
+                            route: None,
                         },
                         &keys,
                         self.deps.ensemble.uncertainty_margin,
@@ -1134,14 +1138,21 @@ impl FactoryRuntime {
             // and its `OPINION_REQUESTED` carries that request's digest. `state_digest` is
             // kept for a cycle of one request, which is every cycle over the bundled
             // definitions.
+            // `route` is which configured model answered the request, and why it was that one
+            // (`docs/03-jev.md` §4); absent when there was no choice of model to make.
             let requests: Vec<serde_json::Value> = assessed_states
                 .requests()
                 .iter()
-                .map(|request| {
-                    json!({
+                .enumerate()
+                .map(|(index, request)| {
+                    let mut entry = json!({
                         "checks": request.checks.iter().map(ToString::to_string).collect::<Vec<_>>(),
                         "state_digest": aftman_core::observation::state_digest(&request.state),
-                    })
+                    });
+                    if let Some(route) = asked.routes.get(index).and_then(Option::as_ref) {
+                        entry["route"] = json!(route);
+                    }
+                    entry
                 })
                 .collect();
             let mut completed = json!({
@@ -1514,6 +1525,12 @@ impl FactoryRuntime {
             .checked_add(self.deps.config.escalation_timeout?)
     }
 
+    /// A terminal status, or `None` to keep supervising.
+    ///
+    /// Without a channel a human can answer through, `NeedsHuman` ends the run: nobody
+    /// can answer, so the run stops with the question recorded rather than proceeding
+    /// on a guess. With one attached it is a wait state and the run keeps going. (A
+    /// cancel-only channel, `RunControl::channel_without_human`, is not one.)
     fn terminal_status(&self, state: &RunState, has_control: bool) -> Option<FactoryStatus> {
         if state.status.is_terminal() {
             return Some(state.status);
@@ -1525,12 +1542,6 @@ impl FactoryRuntime {
     }
 
     // ---- control plane ------------------------------------------------------
-    /// A terminal status, or `None` to keep supervising.
-    ///
-    /// Without a channel a human can answer through, `NeedsHuman` ends the run: nobody
-    /// can answer, so the run stops with the question recorded rather than proceeding
-    /// on a guess. With one attached it is a wait state and the run keeps going. (A
-    /// cancel-only channel, `RunControl::channel_without_human`, is not one.)
 
     /// Apply every control message already queued, without waiting for more.
     async fn drain_control(
@@ -2269,6 +2280,7 @@ impl FactoryRuntime {
     ) -> Result<CycleAnswers, RuntimeError> {
         let mut answers = BTreeMap::new();
         let mut model = None;
+        let mut routes = Vec::new();
         let mut usage = aftman_core::model::Usage::default();
         // All or nothing, up front: a request whose answers the cycle cannot use is never made,
         // nor billed. When what is left of `max_assessments` does not cover every request of
@@ -2321,6 +2333,7 @@ impl FactoryRuntime {
                         }
                     }
                     model.get_or_insert(answered.model);
+                    routes.push(answered.route);
                     usage.input_tokens =
                         sum_tokens(usage.input_tokens, answered.usage.input_tokens);
                     usage.output_tokens =
@@ -2347,6 +2360,7 @@ impl FactoryRuntime {
                     // The tokens of the requests that were made are still reported.
                     return Ok(CycleAnswers {
                         usage,
+                        routes,
                         ..CycleAnswers::none("unavailable")
                     });
                 }
@@ -2361,6 +2375,7 @@ impl FactoryRuntime {
         Ok(CycleAnswers {
             answers: Some(answers),
             model: model.unwrap_or_default(),
+            routes,
             usage,
         })
     }
@@ -3460,6 +3475,8 @@ struct CycleAnswers {
     /// The model that answered, or why none did (`budget_exhausted`, `unavailable`).
     model: String,
     /// Summed over the cycle's requests.
+    /// Per request made, in order: which configured model answered it and why.
+    routes: Vec<Option<aftman_core::model::ModelRoute>>,
     usage: aftman_core::model::Usage,
 }
 
@@ -3468,6 +3485,7 @@ impl CycleAnswers {
         Self {
             answers: None,
             model: model.to_owned(),
+            routes: Vec::new(),
             usage: aftman_core::model::Usage::default(),
         }
     }

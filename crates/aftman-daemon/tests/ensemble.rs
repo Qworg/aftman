@@ -143,6 +143,7 @@ impl DecisionModel for StateModel {
             answers,
             request_id: None,
             attempts: 1,
+            route: None,
         })
     }
 }
@@ -2364,6 +2365,7 @@ impl DecisionModel for R2Model {
             answers,
             request_id: None,
             attempts: 1,
+            route: None,
         })
     }
 }

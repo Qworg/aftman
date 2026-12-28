@@ -175,6 +175,7 @@ impl DecisionModel for ScriptedModel {
             answers,
             request_id: Some("scripted".into()),
             attempts: 1,
+            route: None,
         })
     }
 
@@ -369,6 +370,7 @@ impl DecisionModel for SimulatedModel {
             answers,
             request_id: Some("simulated".into()),
             attempts: 1,
+            route: None,
         })
     }
 

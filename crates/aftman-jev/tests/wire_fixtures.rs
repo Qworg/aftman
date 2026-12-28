@@ -142,7 +142,6 @@ async fn the_recorded_response_drives_a_full_client_call() -> Result<(), Box<dyn
         api_key: Some("recorded-fixture".to_owned()),
         base_url: "https://api.example.test".to_owned(),
         model: "jev-latest".to_owned(),
-        fallback_models: Vec::new(),
         timeout: Duration::from_secs(5),
         ..JevSettings::default()
     };

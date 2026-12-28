@@ -316,8 +316,12 @@ pub async fn doctor(
                 None,
             );
             match engine.probe().await {
-                Ok(result) => {
+                Ok((result, route)) => {
                     outln!("  reachable   yes")?;
+                    for over in &route.passed_over {
+                        outln!("  passed over {} ({})", over.candidate, over.reason)?;
+                    }
+                    outln!("  candidate   {}", route.candidate)?;
                     outln!("  answered by {}", result.model)?;
                     outln!("  latency     {:?}", result.latency)?;
                     if let Some(p) = result.probability {

@@ -27,7 +27,7 @@ pub trait Worker: Send + Sync {
 | `agy` | `--worker agy` | `agy --print="…" --output-format stream-json` | No | `--sandbox` | agy 1.4.2; agy 1.5.25 (failed runs, `--conversation` resume) |
 | `claude` | `--worker claude` | `claude -p --output-format stream-json` | No (resume only) | `--permission-mode` / `--permission-prompts` | claude 2.1.299; claude 2.1.340 (a failed run, `--resume`) |
 | `generic` | `--worker generic --cmd …` | operator-supplied argv template | No | operator's responsibility | — |
-| `herdr-pane` | `--worker herdr:pane --kind <agent>` | drives a herdr pane + recognized agent | **Yes** (`agent prompt`) | inherits the pane's agent; `interactive` allowed here | herdr 0.8.2 |
+| `herdr-pane` | `--worker herdr:pane --kind <agent>` | drives a herdr pane + recognized agent | **Yes** (`agent prompt`) | passed to `claude`/`agy`/`pi`, otherwise `interactive` only (§10) | herdr 0.9.5 |
 | `simulated` | tests / `aftman demo` | in-process | Yes (synthetic) | n/a | — |
 
 `aftman doctor` reports each backend's availability and version. A backend whose binary is missing
@@ -794,10 +794,13 @@ Sequence, using only verified herdr commands:
 ```bash
 herdr pane split --current --direction right --cwd "$REPO" --no-focus
 #   → read .result.pane.pane_id
-herdr agent start <unique-name> --kind <kind> --pane <pane-id>
+herdr agent start <unique-name> --kind <kind> --pane <pane-id> -- <agent args>
 #   → returns when herdr detects the agent and it is ready
-herdr agent prompt <unique-name> "<mission>" --wait --timeout <ms>
-herdr agent get <unique-name>        # working | idle | blocked | done | unknown
+herdr agent prompt <unique-name> "<mission>" --wait \
+  --until working --until blocked --until idle --until done --timeout 20000
+#   → returns as soon as herdr has seen the agent take the mission
+herdr agent get <unique-name>        # .result.agent.agent_status:
+#   → working | idle | blocked | done | unknown
 herdr agent read <unique-name> --source recent-unwrapped --lines 200
 ```
 
@@ -805,7 +808,7 @@ Mapping to the trait:
 
 | Trait call | herdr operation |
 | --- | --- |
-| `run()` | split → `agent start` → `agent prompt --wait`; poll `agent get` for state; read output tails with `agent read` |
+| `run()` | split → `agent start` → `agent prompt --wait`; poll `agent get` for state once a second; read output tails with `agent read` |
 | `steer()` | `agent prompt <name> "<message>"`; reject if state is `blocked` |
 | `terminate()` | `agent send-keys <name> ctrl+c`, then `esc`; close only panes aftman created |
 | `artifact_ref()` | the pane id, published via `WorkerSignal::Artifact` and stored on the worker record so the CLI/web surface can deep-link; the generated agent name (`aftman-<hex>`) is logged |
@@ -820,6 +823,21 @@ Rules copied from the herdr contract, because violating them is user-hostile:
 - never close a pane aftman did not create;
 - treat `blocked` as an escalation, never as `stuck`. herdr's `unknown` does not prove completion
   and is never mapped to success.
+
+**Delivery is proved, not assumed.** `idle` ends the worker's turn only once herdr has seen the
+agent take the mission. An agent blocked at startup (a trust dialog: `agent_not_ready`), or a prompt
+refused with `agent_blocked`, received nothing, so it is escalated and the mission is sent once the
+agent is ready. Any other failure — `agent_prompt_stalled`, a timeout — does not say whether the
+mission arrived: it is never sent twice, the agent is stopped, and the worker **failed**. Time spent
+`blocked` does not count against the worker's timeout. The response shapes are recordings
+(`tests/fixtures/herdr/`, herdr 0.9.5) and the fake herdr in the tests replays them.
+
+**Settings.** `--model`, `--effort` and the permission posture are passed to the agent as its own
+flags (`backends::herdr_agent_args`) for `claude`, `agy` and `pi`. A `sandboxed` claude runs with
+`acceptEdits` and the repository's allowed tools, and asks in the pane about anything else. For every
+other kind aftman knows no flags, so a model, an effort, `auto-approve`, or `sandboxed` without
+`--external-sandbox` is refused rather than recorded and not applied; use
+`--permissions interactive`.
 
 Because the pane's agent is a live interactive session, this backend is **steerable** and is the
 only backend where the `interactive` permission mode is allowed. A `blocked` agent is reported as a

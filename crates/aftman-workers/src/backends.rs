@@ -295,6 +295,13 @@ pub enum SpecError {
 
     #[error("a claude allowed-tools entry is invalid: {reason}")]
     InvalidAllowedTool { reason: &'static str },
+
+    #[error(
+        "aftman does not know how to pass {what} to a herdr `{kind}` agent, and will not \
+         record a setting it did not apply. For permissions, use `--permissions interactive` \
+         (the agent asks in its pane) or `--external-sandbox`."
+    )]
+    HerdrAgentOption { kind: String, what: &'static str },
 }
 
 /// Check Claude's per-repository allowed-tool list at both configuration and launch time.
@@ -517,6 +524,86 @@ pub fn claude(
         steer: SteerProtocol::None,
         working_dir_is_repo: true,
     })
+}
+
+/// The arguments for an agent started in a herdr pane: its model, effort and permission
+/// posture, in the flags its own CLI takes interactively.
+///
+/// A posture that cannot be passed is refused, as it is for the subprocess backends: the run
+/// records the posture, so it must be the one the agent was given. Unlike a `claude -p`
+/// worker, a `sandboxed` claude here still asks, because a person can answer in the pane.
+///
+/// # Errors
+/// A setting this agent kind has no known flag for, or an invalid allowed-tools entry.
+pub fn herdr_agent_args(kind: &str, options: &BackendOptions) -> Result<Vec<String>, SpecError> {
+    let mut args: Vec<String> = Vec::new();
+    let mut flag = |name: &str, value: Option<&str>| {
+        args.push(name.to_owned());
+        args.extend(value.map(str::to_owned));
+    };
+    let (posture_ok, effort_flag) = match kind {
+        "claude" => {
+            match options.permissions {
+                PermissionMode::Sandboxed => {
+                    flag("--permission-mode", Some("acceptEdits"));
+                    if !options.allowed_tools.is_empty() {
+                        validate_allowed_tools(&options.allowed_tools)?;
+                        flag("--allowedTools", None);
+                        for tool in &options.allowed_tools {
+                            flag(tool, None);
+                        }
+                    }
+                }
+                PermissionMode::AutoApprove => {
+                    flag("--permission-mode", Some("bypassPermissions"));
+                }
+                PermissionMode::Interactive => {}
+            }
+            (true, Some("--effort"))
+        }
+        "agy" => {
+            match options.permissions {
+                PermissionMode::Sandboxed => flag("--sandbox", None),
+                PermissionMode::AutoApprove => flag("--dangerously-skip-permissions", None),
+                PermissionMode::Interactive => {}
+            }
+            (true, Some("--effort"))
+        }
+        "pi" => {
+            // As for the subprocess: the repository's own extensions are not loaded, and
+            // `sandboxed` is honest only over isolation someone else provides.
+            validate(WorkerKind::Pi, options)?;
+            flag("--no-approve", None);
+            (true, Some("--thinking"))
+        }
+        _ => (
+            options.permissions == PermissionMode::Interactive
+                || (options.permissions == PermissionMode::Sandboxed && options.external_sandbox),
+            None,
+        ),
+    };
+    let refuse = |what| {
+        Err(SpecError::HerdrAgentOption {
+            kind: kind.to_owned(),
+            what,
+        })
+    };
+    if !posture_ok {
+        return refuse("this permission posture");
+    }
+    if let Some(effort) = &options.effort {
+        match effort_flag {
+            Some(name) => flag(name, Some(effort)),
+            None => return refuse("an effort"),
+        }
+    }
+    if let Some(model) = &options.model {
+        if effort_flag.is_none() {
+            return refuse("a model");
+        }
+        flag("--model", Some(model));
+    }
+    Ok(args)
 }
 
 /// Write a mission file readable by this user only, in a directory only this user can
@@ -1254,6 +1341,56 @@ mod tests {
     }
 
     // ---- claude ------------------------------------------------------------
+
+    #[test]
+    fn a_herdr_agent_is_given_its_settings_or_the_run_is_refused() -> Result<(), SpecError> {
+        let set = BackendOptions {
+            model: Some("m".to_owned()),
+            effort: Some("high".to_owned()),
+            human_available: true,
+            ..opts()
+        };
+        let with = |permissions, external_sandbox| BackendOptions {
+            permissions,
+            external_sandbox,
+            ..set.clone()
+        };
+        let args = |kind: &str, options: &BackendOptions| super::herdr_agent_args(kind, options);
+        assert_eq!(
+            args("claude", &with(PermissionMode::Sandboxed, false))?.join(" "),
+            "--permission-mode acceptEdits --effort high --model m"
+        );
+        assert_eq!(
+            args("agy", &with(PermissionMode::AutoApprove, false))?.join(" "),
+            "--dangerously-skip-permissions --effort high --model m"
+        );
+        assert_eq!(
+            args("pi", &with(PermissionMode::Interactive, false))?.join(" "),
+            "--no-approve --thinking high --model m"
+        );
+        assert!(matches!(
+            args("pi", &with(PermissionMode::Sandboxed, false)),
+            Err(SpecError::SandboxNotExpressible { .. })
+        ));
+        // An agent aftman knows no flags for: only what needs none.
+        let bare = |permissions| BackendOptions {
+            permissions,
+            human_available: true,
+            ..BackendOptions::default()
+        };
+        assert!(args("codex", &bare(PermissionMode::Interactive))?.is_empty());
+        for options in [
+            bare(PermissionMode::Sandboxed),
+            bare(PermissionMode::AutoApprove),
+            with(PermissionMode::Interactive, false),
+        ] {
+            assert!(matches!(
+                args("codex", &options),
+                Err(SpecError::HerdrAgentOption { .. })
+            ));
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_claude_verifier_is_given_the_verdict_schema_and_a_coder_is_not() -> Result<(), SpecError> {

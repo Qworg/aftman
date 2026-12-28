@@ -7,11 +7,15 @@
 //!
 //! Sequence (verified herdr commands):
 //! `pane split --current --direction right --cwd <repo> --no-focus` →
-//! `agent start <name> --kind <kind> --pane <id>` →
-//! `agent prompt <name> <mission> --wait --timeout <ms>` → poll `agent get` and read
+//! `agent start <name> --kind <kind> --pane <id> -- <agent args>` →
+//! `agent prompt <name> <mission> --wait --until …`, which returns as soon as herdr has
+//! seen the agent take the mission → poll `agent get` and read
 //! `agent read --source recent-unwrapped --lines 200`. `blocked` is signalled as a
 //! `WorkerSignal::Blocked` escalation, never treated as stuck; `unknown` never completes
-//! and `done`/`idle` only end the *worker turn*, never the run.
+//! and `done`/`idle` only end the *worker turn*, never the run — and end it only once the
+//! mission is known to have been delivered.
+//!
+//! The response shapes are recorded from herdr 0.9.5 (`tests/fixtures/herdr/`).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,11 +41,16 @@ pub const HERDR_ENV: &str = "HERDR_ENV";
 /// The default binary name. Resolved through the worker's environment (`PATH`).
 pub const DEFAULT_PROGRAM: &str = "herdr";
 
-/// How often the run loop polls `agent get` / reads the pane.
-pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// How often the run loop polls `agent get` / reads the pane. Each poll is two herdr
+/// processes for as long as the agent works, so this is not a tight loop.
+pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-/// A single herdr control invocation is bounded by this unless a longer caller timeout is
-/// passed (as for `agent prompt --wait`).
+/// How long herdr may take to see the agent take a prompt, in milliseconds. herdr itself
+/// gives up after five seconds without activity (`agent_prompt_stalled`); this bounds the
+/// submission as a whole and stays inside [`COMMAND_TIMEOUT`].
+const SUBMIT_TIMEOUT_MS: &str = "20000";
+
+/// A single herdr control invocation is bounded by this.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The most output one herdr CLI invocation may produce before it is truncated.
@@ -61,6 +70,9 @@ pub struct HerdrOptions {
     /// socket path, …). Added to the worker's scrubbed environment through
     /// [`crate::worker_environment`] like any other extra.
     pub context: BTreeMap<String, String>,
+    /// Arguments for the agent itself, after herdr's `--`: its model, effort and permission
+    /// posture ([`crate::backends::herdr_agent_args`]).
+    pub agent_args: Vec<String>,
     pub poll_interval: Duration,
 }
 
@@ -71,8 +83,15 @@ impl HerdrOptions {
             program: DEFAULT_PROGRAM.to_owned(),
             kind: kind.into(),
             context,
+            agent_args: Vec::new(),
             poll_interval: DEFAULT_POLL_INTERVAL,
         }
+    }
+
+    #[must_use]
+    pub fn with_agent_args(mut self, args: Vec<String>) -> Self {
+        self.agent_args = args;
+        self
     }
 
     #[must_use]
@@ -145,17 +164,18 @@ impl HerdrPaneWorker {
         &self,
         args: &[&str],
         extra: &[(String, String)],
-        timeout: Duration,
     ) -> Result<CliOutput, WorkerError> {
         let mut command = Command::new(&self.options.program);
         command
             .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+            .stderr(std::process::Stdio::piped())
+            // A call given up on, or a run aborted during one, must not leave herdr waiting.
+            .kill_on_drop(true);
         command.env_clear();
         command.envs(crate::worker_environment(extra));
-        let output = match tokio::time::timeout(timeout, command.output()).await {
+        let output = match tokio::time::timeout(COMMAND_TIMEOUT, command.output()).await {
             Ok(Ok(output)) => output,
             Ok(Err(error)) => {
                 return Err(WorkerError::Launch {
@@ -167,7 +187,7 @@ impl HerdrPaneWorker {
                 return Err(WorkerError::Io(format!(
                     "herdr {} timed out after {}s",
                     args.first().copied().unwrap_or("?"),
-                    timeout.as_secs()
+                    COMMAND_TIMEOUT.as_secs()
                 )));
             }
         };
@@ -185,21 +205,64 @@ impl HerdrPaneWorker {
             .clone()
     }
 
+    async fn state(&self, live: &Live) -> HerdrState {
+        self.cli(&["agent", "get", &live.agent], &live.extra)
+            .await
+            .map_or(HerdrState::Unknown, |out| agent_status(&out))
+    }
+
+    /// Submit a prompt and learn whether the agent took it.
+    ///
+    /// `--wait` makes herdr require observed activity after the submission, and naming every
+    /// state in `--until` makes it return at once when it has seen some, rather than holding
+    /// this call for the whole turn: the turn is watched by polling, so its output and its
+    /// approval prompts are seen while it runs.
+    async fn submit(&self, live: &Live, text: &str) -> Result<Submission, WorkerError> {
+        let out = self
+            .cli(
+                &[
+                    "agent",
+                    "prompt",
+                    &live.agent,
+                    text,
+                    "--wait",
+                    "--until",
+                    "working",
+                    "--until",
+                    "blocked",
+                    "--until",
+                    "idle",
+                    "--until",
+                    "done",
+                    "--timeout",
+                    SUBMIT_TIMEOUT_MS,
+                ],
+                &live.extra,
+            )
+            .await?;
+        if out.success {
+            return Ok(Submission::Delivered);
+        }
+        if error_code(&out).as_deref() == Some("agent_blocked") {
+            return Ok(Submission::NotSent);
+        }
+        // It may have been taken late: an agent seen at work has the prompt.
+        if matches!(
+            self.state(live).await,
+            HerdrState::Working | HerdrState::Blocked
+        ) {
+            return Ok(Submission::Delivered);
+        }
+        Ok(Submission::Unproven(cli_detail(&out, 300)))
+    }
+
     async fn send_stop_keys(&self, live: &Live) {
         let _ = self
-            .cli(
-                &["agent", "send-keys", &live.agent, "ctrl+c"],
-                &live.extra,
-                COMMAND_TIMEOUT,
-            )
+            .cli(&["agent", "send-keys", &live.agent, "ctrl+c"], &live.extra)
             .await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         let _ = self
-            .cli(
-                &["agent", "send-keys", &live.agent, "esc"],
-                &live.extra,
-                COMMAND_TIMEOUT,
-            )
+            .cli(&["agent", "send-keys", &live.agent, "esc"], &live.extra)
             .await;
     }
 }
@@ -289,55 +352,42 @@ impl HerdrState {
     }
 }
 
-fn extract_state(value: &Value) -> HerdrState {
-    fn walk(value: &Value) -> Option<HerdrState> {
-        match value {
-            Value::Object(map) => {
-                for key in ["state", "agent_state", "lifecycle_state"] {
-                    if let Some(state) = map
-                        .get(key)
-                        .and_then(Value::as_str)
-                        .and_then(HerdrState::parse)
-                    {
-                        return Some(state);
-                    }
-                }
-                map.values().find_map(walk)
-            }
-            Value::Array(items) => items.iter().find_map(walk),
-            _ => None,
-        }
+/// The lifecycle state in an `agent get` response: `.result.agent.agent_status`.
+fn agent_status(out: &CliOutput) -> HerdrState {
+    if !out.success {
+        return HerdrState::Unknown;
     }
-    walk(value).unwrap_or(HerdrState::Unknown)
+    parse_json(&out.stdout)
+        .as_ref()
+        .and_then(|value| value.pointer("/result/agent/agent_status"))
+        .and_then(Value::as_str)
+        .and_then(HerdrState::parse)
+        .unwrap_or(HerdrState::Unknown)
 }
 
-fn extract_text(value: &Value) -> Option<String> {
-    fn walk(value: &Value) -> Option<String> {
-        match value {
-            Value::String(text) => Some(text.clone()),
-            Value::Array(items) => {
-                let strings: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
-                (!strings.is_empty()).then(|| strings.join("\n"))
-            }
-            Value::Object(map) => {
-                for key in ["text", "output", "content", "lines"] {
-                    if let Some(found) = map.get(key).and_then(walk) {
-                        return Some(found);
-                    }
-                }
-                map.get("result").and_then(walk)
-            }
-            _ => None,
-        }
-    }
-    let found = walk(value)?;
-    if found.trim().is_empty() {
-        None
-    } else {
-        Some(found)
-    }
+/// herdr's own error code, from the JSON it prints on stderr: `.error.code`.
+fn error_code(out: &CliOutput) -> Option<String> {
+    parse_json(&out.stderr)?
+        .pointer("/error/code")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
+/// What became of a prompt.
+enum Submission {
+    /// herdr saw the agent take it.
+    Delivered,
+    /// herdr refused it before sending any input: the agent is at an approval prompt. Safe
+    /// to submit again once it is not.
+    NotSent,
+    /// It may or may not have reached the agent, so it is never submitted again.
+    Unproven(String),
+}
+
+/// Append what a pane snapshot adds to the last one.
+///
+/// Line by line: an agent's screen ends in a footer that is redrawn on every poll, so
+/// comparing whole snapshots would log the entire pane once a second.
 fn append_snapshot(
     output: &Mutex<aftman_core::log::BoundedLog>,
     previous: &mut String,
@@ -347,19 +397,27 @@ fn append_snapshot(
     if snapshot.trim().is_empty() || snapshot == previous {
         return;
     }
+    let old: Vec<&str> = previous.lines().collect();
+    let new: Vec<&str> = snapshot.lines().collect();
+    // The window may have scrolled: find where its first lines were last time.
+    let common = (0..old.len())
+        .map(|start| {
+            old[start..]
+                .iter()
+                .zip(&new)
+                .take_while(|(a, b)| a == b)
+                .count()
+        })
+        .max()
+        .unwrap_or(0);
     let mut log = output
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(suffix) = snapshot.strip_prefix(previous.as_str()) {
-        if !suffix.is_empty() {
-            log.push(Stream::Stdout, suffix);
-            if !suffix.ends_with('\n') {
-                log.push(Stream::Stdout, "\n");
-            }
-        }
-    } else {
-        log.push(Stream::Stdout, "\n--- herdr pane output ---\n");
-        log.push(Stream::Stdout, snapshot);
+    if !old.is_empty() && common == 0 {
+        log.push(Stream::Stdout, "--- herdr pane output ---\n");
+    }
+    for line in &new[common..] {
+        log.push(Stream::Stdout, line);
         log.push(Stream::Stdout, "\n");
     }
     *previous = snapshot.to_owned();
@@ -375,27 +433,19 @@ fn agent_name(id: aftman_core::ids::WorkerId) -> String {
     format!("aftman-{hex}")
 }
 
-fn is_blocked_error(out: &CliOutput) -> bool {
-    let combined = format!("{} {}", out.stderr, out.stdout).to_ascii_lowercase();
-    combined.contains("agent_blocked")
-        || combined.contains("agent_not_ready")
-        || combined.contains("blocked")
-}
-
-fn is_not_ready_start(out: &CliOutput) -> bool {
-    let combined = format!("{} {}", out.stderr, out.stdout).to_ascii_lowercase();
-    combined.contains("agent_not_ready")
-}
-
-fn cli_error(what: &str, out: &CliOutput) -> WorkerError {
+fn cli_detail(out: &CliOutput, max: usize) -> String {
     let detail = if out.stderr.trim().is_empty() {
         &out.stdout
     } else {
         &out.stderr
     };
+    first_line_bounded(detail, max)
+}
+
+fn cli_error(what: &str, out: &CliOutput) -> WorkerError {
     WorkerError::Launch {
         kind: "herdr:pane".to_owned(),
-        message: format!("herdr {what} failed: {}", first_line_bounded(detail, 300)),
+        message: format!("herdr {what} failed: {}", cli_detail(out, 300)),
     }
 }
 
@@ -439,7 +489,7 @@ impl Worker for HerdrPaneWorker {
             })?
             .to_owned();
         let name = agent_name(ctx.id);
-        let deadline = tokio::time::Instant::now() + ctx.timeout;
+        let mut deadline = tokio::time::Instant::now() + ctx.timeout;
 
         let split = self
             .cli(
@@ -454,7 +504,6 @@ impl Worker for HerdrPaneWorker {
                     "--no-focus",
                 ],
                 &extra,
-                COMMAND_TIMEOUT,
             )
             .await?;
         if !split.success {
@@ -486,59 +535,34 @@ impl Worker for HerdrPaneWorker {
         let _active = ActiveGuard(Arc::clone(&live));
         sink.artifact(pane_id.clone());
 
-        let start = self
-            .cli(
-                &[
-                    "agent",
-                    "start",
-                    &name,
-                    "--kind",
-                    &self.options.kind,
-                    "--pane",
-                    &pane_id,
-                ],
-                &extra,
-                COMMAND_TIMEOUT,
-            )
-            .await?;
-        if !start.success && !is_not_ready_start(&start) {
+        let mut start_args = vec![
+            "agent",
+            "start",
+            &name,
+            "--kind",
+            &self.options.kind,
+            "--pane",
+            &pane_id,
+        ];
+        if !self.options.agent_args.is_empty() {
+            start_args.push("--");
+            start_args.extend(self.options.agent_args.iter().map(String::as_str));
+        }
+        let start = self.cli(&start_args, &extra).await?;
+        // Blocked during startup (a trust dialog, say): the agent is there and keeps its
+        // name, and the mission waits until a person has answered.
+        let mut ready = start.success;
+        if !ready && error_code(&start).as_deref() != Some("agent_not_ready") {
             // We created this pane; clean it up before failing. Never close a pane we did
             // not create (docs/04-workers.md §10).
-            let _ = self
-                .cli(&["pane", "close", &pane_id], &extra, COMMAND_TIMEOUT)
-                .await;
+            let _ = self.cli(&["pane", "close", &pane_id], &extra).await;
             return Err(cli_error("agent start", &start));
         }
 
-        let timeout_ms = u64::try_from(ctx.timeout.as_millis())
-            .unwrap_or(u64::MAX)
-            .max(1)
-            .to_string();
-        let prompt = self
-            .cli(
-                &[
-                    "agent",
-                    "prompt",
-                    &name,
-                    &ctx.mission,
-                    "--wait",
-                    "--timeout",
-                    &timeout_ms,
-                ],
-                &extra,
-                ctx.timeout.saturating_add(COMMAND_TIMEOUT),
-            )
-            .await;
+        let mut delivered = false;
         let mut blocked_reported = false;
-        if let Ok(out) = &prompt
-            && !out.success
-            && is_blocked_error(out)
-        {
-            blocked_reported = true;
-            sink.blocked();
-        }
-
         let mut previous_output = String::new();
+        let mut last_poll = tokio::time::Instant::now();
         loop {
             if let Some(reason) = *live
                 .terminated
@@ -548,16 +572,23 @@ impl Worker for HerdrPaneWorker {
                 return Ok(WorkerOutcome::Terminated { reason });
             }
 
-            let get = self
-                .cli(&["agent", "get", &name], &extra, COMMAND_TIMEOUT)
-                .await;
-            let state = match get {
-                Ok(out) if out.success => parse_json(&out.stdout)
-                    .as_ref()
-                    .map(extract_state)
-                    .unwrap_or(HerdrState::Unknown),
-                _ => HerdrState::Unknown,
-            };
+            // Until the mission is delivered, `idle` means "ready for it", not "finished".
+            if ready && !delivered {
+                match self.submit(&live, &ctx.mission).await? {
+                    Submission::Delivered => delivered = true,
+                    Submission::NotSent => ready = false,
+                    Submission::Unproven(detail) => {
+                        // Never submitted twice, and never reported as completed work. Stopped,
+                        // in case it did arrive and the agent is about to act on it.
+                        self.send_stop_keys(&live).await;
+                        return Ok(WorkerOutcome::StreamError {
+                            message: format!("herdr could not deliver the mission: {detail}"),
+                        });
+                    }
+                }
+            }
+
+            let state = self.state(&live).await;
             if let Ok(read) = self
                 .cli(
                     &[
@@ -570,39 +601,40 @@ impl Worker for HerdrPaneWorker {
                         "200",
                     ],
                     &extra,
-                    COMMAND_TIMEOUT,
                 )
                 .await
                 && read.success
+                && !read.stdout.trim().is_empty()
             {
-                let text = parse_json(&read.stdout)
-                    .as_ref()
-                    .and_then(extract_text)
-                    .or_else(|| (!read.stdout.trim().is_empty()).then(|| read.stdout.clone()));
-                if let Some(text) = text {
-                    let before = previous_output.clone();
-                    append_snapshot(&ctx.output, &mut previous_output, &text);
-                    if previous_output != before {
-                        sink.activity();
-                    }
+                let before = previous_output.clone();
+                append_snapshot(&ctx.output, &mut previous_output, &read.stdout);
+                if previous_output != before {
+                    sink.activity();
                 }
             }
 
+            let now = tokio::time::Instant::now();
             match state {
                 HerdrState::Blocked => {
                     if !blocked_reported {
                         blocked_reported = true;
                         sink.blocked();
                     }
+                    // The run is waiting for a person, and that time is not the worker's.
+                    deadline += now.saturating_duration_since(last_poll);
                 }
                 HerdrState::Working => blocked_reported = false,
                 // `idle`/`done` settle the worker turn only: the runtime still has to
                 // assess the work; `done` alone never finishes a run.
-                HerdrState::Idle | HerdrState::Done => return Ok(WorkerOutcome::Completed),
+                HerdrState::Idle | HerdrState::Done if delivered => {
+                    return Ok(WorkerOutcome::Completed);
+                }
+                HerdrState::Idle | HerdrState::Done => ready = true,
                 // `unknown` proves nothing: keep polling until a real state or the timeout.
                 HerdrState::Unknown => {}
             }
-            if tokio::time::Instant::now() >= deadline {
+            last_poll = now;
+            if now >= deadline {
                 self.send_stop_keys(&live).await;
                 return Ok(WorkerOutcome::TimedOut);
             }
@@ -610,7 +642,7 @@ impl Worker for HerdrPaneWorker {
             let wait = tokio::time::sleep(
                 self.options
                     .poll_interval
-                    .min(deadline.saturating_duration_since(tokio::time::Instant::now())),
+                    .min(deadline.saturating_duration_since(now)),
             );
             tokio::pin!(wait);
             let stopped = live.stop.notified();
@@ -631,38 +663,19 @@ impl Worker for HerdrPaneWorker {
                 reason: "worker is not running".to_owned(),
             });
         };
-        let get = self
-            .cli(&["agent", "get", &live.agent], &live.extra, COMMAND_TIMEOUT)
-            .await?;
-        let state = match get {
-            ref out if out.success => parse_json(&out.stdout)
-                .as_ref()
-                .map(extract_state)
-                .unwrap_or(HerdrState::Unknown),
-            _ => HerdrState::Unknown,
-        };
-        if state == HerdrState::Blocked {
+        if self.state(&live).await == HerdrState::Blocked {
             return Ok(SteerOutcome::Rejected {
                 reason: "the agent is waiting at an approval prompt".to_owned(),
             });
         }
         let out = self
-            .cli(
-                &["agent", "prompt", &live.agent, message],
-                &live.extra,
-                COMMAND_TIMEOUT,
-            )
+            .cli(&["agent", "prompt", &live.agent, message], &live.extra)
             .await?;
         if out.success {
             Ok(SteerOutcome::Delivered)
         } else {
-            let detail = if out.stderr.trim().is_empty() {
-                &out.stdout
-            } else {
-                &out.stderr
-            };
             Ok(SteerOutcome::Rejected {
-                reason: first_line_bounded(detail, 200),
+                reason: cli_detail(&out, 200),
             })
         }
     }
@@ -798,7 +811,8 @@ mod tests {
     use aftman_core::log::BoundedLog;
     use aftman_core::notify::{RunNotification, RunNotifier};
     use aftman_core::worker::{
-        SteerOutcome, TerminateReason, Worker, WorkerCtx, WorkerEventSink, WorkerOutcome,
+        SteerOutcome, TerminateReason, Worker, WorkerCtx, WorkerError, WorkerEventSink,
+        WorkerOutcome, WorkerSignal,
     };
     use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt as _;
@@ -809,49 +823,73 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    /// Replies with the recorded responses, so a field aftman reads is one herdr sends. The
+    /// state the test wants replaces the recorded one; `prompt-fails` and `start-fails` name
+    /// the recorded error to answer with.
     const FAKE_HERDR: &str = r#"#!/bin/sh
 dir="${FAKE_HERDR_DIR:?}"
 printf '%s\n' "$*" >> "$dir/invocations"
+fail() { cat "$dir/error-$(cat "$1").json" >&2; exit 1; }
+state=$(cat "$dir/state" 2>/dev/null || echo unknown)
 case "$1 $2" in
-  "pane split")
-    printf '%s\n' '{"result":{"pane":{"pane_id":"w1:p9"}}}'
-    ;;
+  "pane split") cat "$dir/pane-split.json" ;;
   "agent start")
-    if [ -f "$dir/start-fails" ]; then
-      printf '%s\n' '{"error":{"code":"agent_not_ready"}}' >&2
-      exit 1
-    fi
-    printf '%s\n' '{"result":{"agent":{"name":"ok"}}}'
+    [ -f "$dir/start-fails" ] && fail "$dir/start-fails"
+    cat "$dir/agent-start.json"
     ;;
   "agent prompt")
-    if [ -f "$dir/prompt-blocked" ]; then
-      printf '%s\n' '{"error":{"code":"agent_blocked"}}' >&2
-      exit 1
-    fi
-    printf '%s\n' '{"result":{"submitted":true}}'
+    [ -f "$dir/prompt-fails" ] && fail "$dir/prompt-fails"
+    [ -f "$dir/after-prompt" ] && cp "$dir/after-prompt" "$dir/state"
+    cat "$dir/agent-prompt.json"
     ;;
   "agent get")
-    state=$(cat "$dir/state" 2>/dev/null || echo unknown)
-    printf '{"result":{"agent":{"state":"%s"}}}\n' "$state"
+    sed "s/\"agent_status\":\"[a-z]*\"/\"agent_status\":\"$state\"/" "$dir/agent-get.json"
     ;;
-  "agent read")
-    printf '%s\n' '{"result":{"text":"pane output line"}}'
-    ;;
-  "agent send-keys")
-    printf '%s\n' '{"result":{"ok":true}}'
-    ;;
-  "pane close")
-    printf '%s\n' '{"result":{"ok":true}}'
-    ;;
-  *)
-    printf '%s\n' '{"result":{"ok":true}}'
-    ;;
+  "agent read") printf '%s\n' 'pane output line' ;;
 esac
 "#;
+
+    const RECORDED: &[(&str, &str)] = &[
+        (
+            "pane-split.json",
+            include_str!("../tests/fixtures/herdr/pane-split.json"),
+        ),
+        (
+            "agent-start.json",
+            include_str!("../tests/fixtures/herdr/agent-start.json"),
+        ),
+        (
+            "agent-prompt.json",
+            include_str!("../tests/fixtures/herdr/agent-prompt.json"),
+        ),
+        (
+            "agent-get.json",
+            include_str!("../tests/fixtures/herdr/agent-get.json"),
+        ),
+        (
+            "error-agent-blocked.json",
+            include_str!("../tests/fixtures/herdr/error-agent-blocked.json"),
+        ),
+        (
+            "error-agent-not-ready.json",
+            include_str!("../tests/fixtures/herdr/error-agent-not-ready.json"),
+        ),
+        (
+            "error-agent-prompt-stalled.json",
+            include_str!("../tests/fixtures/herdr/error-agent-prompt-stalled.json"),
+        ),
+        (
+            "error-agent-not-found.json",
+            include_str!("../tests/fixtures/herdr/error-agent-not-found.json"),
+        ),
+    ];
 
     fn fake_herdr(dir: &Path) -> Result<std::path::PathBuf, std::io::Error> {
         let path = dir.join("herdr");
         std::fs::write(&path, FAKE_HERDR)?;
+        for (name, text) in RECORDED {
+            std::fs::write(dir.join(name), text)?;
+        }
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
         Ok(path)
     }
@@ -962,14 +1000,14 @@ esac
                 .any(|l| l.starts_with("agent prompt aftman-") && l.contains("--wait")),
             "{lines:?}"
         );
-        assert_eq!(worker.artifact_ref().as_deref(), Some("w1:p9"));
+        assert_eq!(worker.artifact_ref().as_deref(), Some("w1:p2"));
         let mut artifact = None;
         while let Ok(signal) = rx.try_recv() {
-            if let aftman_core::worker::WorkerSignal::Artifact(id) = signal {
+            if let WorkerSignal::Artifact(id) = signal {
                 artifact = Some(id);
             }
         }
-        assert_eq!(artifact.as_deref(), Some("w1:p9"));
+        assert_eq!(artifact.as_deref(), Some("w1:p2"));
         let log = output
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -978,42 +1016,151 @@ esac
         Ok(())
     }
 
+    type Running = tokio::task::JoinHandle<Result<WorkerOutcome, WorkerError>>;
+
+    /// Start a worker against the fake in `dir`, returning its task and its signals.
+    fn start(
+        dir: &Path,
+        herdr: &Path,
+        timeout: Duration,
+    ) -> (Running, mpsc::UnboundedReceiver<WorkerSignal>) {
+        let worker = HerdrPaneWorker::new(options(dir, herdr, &[]));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let output = Arc::new(Mutex::new(BoundedLog::new(100, 4000)));
+        let task = tokio::spawn(async move {
+            worker
+                .run(ctx(output, timeout, Vec::new()), WorkerEventSink::new(tx))
+                .await
+        });
+        (task, rx)
+    }
+
+    async fn blocked_signal(rx: &mut mpsc::UnboundedReceiver<WorkerSignal>) -> TestResult {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(signal) = rx.recv().await {
+                if matches!(signal, WorkerSignal::Blocked) {
+                    return Ok(());
+                }
+            }
+            Err("the worker ended without signalling blocked".into())
+        })
+        .await?
+    }
+
+    fn prompts(dir: &Path) -> Result<usize, std::io::Error> {
+        Ok(std::fs::read_to_string(dir.join("invocations"))?
+            .lines()
+            .filter(|line| line.starts_with("agent prompt"))
+            .count())
+    }
+
     #[tokio::test]
-    async fn blocked_is_signalled_and_unknown_never_completes() -> TestResult {
+    async fn an_agent_that_blocks_mid_turn_is_signalled_and_unknown_never_completes() -> TestResult
+    {
         let dir = tempfile::tempdir()?;
         let herdr = fake_herdr(dir.path())?;
-        std::fs::write(dir.path().join("state"), "blocked")?;
-        std::fs::write(dir.path().join("prompt-blocked"), "1")?;
-        let worker = Arc::new(HerdrPaneWorker::new(options(dir.path(), &herdr, &[])));
-        let output = Arc::new(Mutex::new(BoundedLog::new(100, 4000)));
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let running = {
-            let worker = Arc::clone(&worker);
-            let output = Arc::clone(&output);
-            tokio::spawn(async move {
-                worker
-                    .run(
-                        ctx(output, Duration::from_secs(3), Vec::new()),
-                        WorkerEventSink::new(tx),
-                    )
-                    .await
-            })
-        };
-        // Wait for the blocked signal, then make the agent unknown: it must not complete.
-        let mut saw_blocked = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while tokio::time::Instant::now() < deadline && !saw_blocked {
-            if let Some(aftman_core::worker::WorkerSignal::Blocked) = rx.recv().await {
-                saw_blocked = true;
-            }
-        }
-        assert!(saw_blocked, "blocked must be signalled");
+        std::fs::write(dir.path().join("after-prompt"), "blocked")?;
+        let (running, mut rx) = start(dir.path(), &herdr, Duration::from_secs(30));
+        blocked_signal(&mut rx).await?;
         std::fs::write(dir.path().join("state"), "unknown")?;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!running.is_finished(), "unknown must not complete the turn");
         std::fs::write(dir.path().join("state"), "done")?;
-        let outcome = tokio::time::timeout(Duration::from_secs(2), running).await???;
+        let outcome = tokio::time::timeout(Duration::from_secs(10), running).await???;
         assert_eq!(outcome, WorkerOutcome::Completed);
+        assert_eq!(prompts(dir.path())?, 1, "delivered once");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_agent_blocked_at_startup_gets_its_mission_once_it_is_ready() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let herdr = fake_herdr(dir.path())?;
+        std::fs::write(dir.path().join("start-fails"), "agent-not-ready")?;
+        std::fs::write(dir.path().join("state"), "blocked")?;
+        let (running, mut rx) = start(dir.path(), &herdr, Duration::from_secs(30));
+        blocked_signal(&mut rx).await?;
+        assert_eq!(prompts(dir.path())?, 0, "nothing is sent to a trust dialog");
+        // A person answers the dialog: `idle` now means ready, not finished.
+        std::fs::write(dir.path().join("after-prompt"), "done")?;
+        std::fs::write(dir.path().join("state"), "idle")?;
+        let outcome = tokio::time::timeout(Duration::from_secs(10), running).await???;
+        assert_eq!(outcome, WorkerOutcome::Completed);
+        assert_eq!(prompts(dir.path())?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_prompt_refused_at_an_approval_prompt_is_sent_again_once_it_clears() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let herdr = fake_herdr(dir.path())?;
+        std::fs::write(dir.path().join("prompt-fails"), "agent-blocked")?;
+        std::fs::write(dir.path().join("state"), "blocked")?;
+        let (running, mut rx) = start(dir.path(), &herdr, Duration::from_secs(30));
+        blocked_signal(&mut rx).await?;
+        std::fs::remove_file(dir.path().join("prompt-fails"))?;
+        std::fs::write(dir.path().join("state"), "idle")?;
+        let outcome = tokio::time::timeout(Duration::from_secs(10), running).await???;
+        assert_eq!(outcome, WorkerOutcome::Completed);
+        assert_eq!(prompts(dir.path())?, 2, "refused before input, then sent");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_mission_that_was_not_delivered_is_a_failure_not_a_completion() -> TestResult {
+        for code in ["agent-prompt-stalled", "agent-not-found"] {
+            let dir = tempfile::tempdir()?;
+            let herdr = fake_herdr(dir.path())?;
+            std::fs::write(dir.path().join("prompt-fails"), code)?;
+            std::fs::write(dir.path().join("state"), "idle")?;
+            let (running, _rx) = start(dir.path(), &herdr, Duration::from_secs(30));
+            let outcome = tokio::time::timeout(Duration::from_secs(10), running).await???;
+            let WorkerOutcome::StreamError { message } = &outcome else {
+                return Err(format!("{code}: {outcome:?}").into());
+            };
+            assert!(message.contains(&code.replace('-', "_")), "{message}");
+            assert_eq!(prompts(dir.path())?, 1, "never submitted twice");
+            let log = std::fs::read_to_string(dir.path().join("invocations"))?;
+            assert!(log.contains("send-keys"), "stopped in case it arrived late");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn time_spent_waiting_for_a_person_is_not_the_workers() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let herdr = fake_herdr(dir.path())?;
+        std::fs::write(dir.path().join("after-prompt"), "blocked")?;
+        let (running, mut rx) = start(dir.path(), &herdr, Duration::from_secs(2));
+        blocked_signal(&mut rx).await?;
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(!running.is_finished(), "blocked past its timeout");
+        // Back at work, its own limit applies again.
+        std::fs::write(dir.path().join("state"), "working")?;
+        let outcome = tokio::time::timeout(Duration::from_secs(10), running).await???;
+        assert_eq!(outcome, WorkerOutcome::TimedOut);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn agent_arguments_follow_the_separator() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let herdr = fake_herdr(dir.path())?;
+        std::fs::write(dir.path().join("state"), "idle")?;
+        let worker = HerdrPaneWorker::new(
+            options(dir.path(), &herdr, &[])
+                .with_agent_args(vec!["--model".to_owned(), "opus".to_owned()]),
+        );
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let output = Arc::new(Mutex::new(BoundedLog::new(100, 4000)));
+        worker
+            .run(
+                ctx(output, Duration::from_secs(10), Vec::new()),
+                WorkerEventSink::new(tx),
+            )
+            .await?;
+        let log = std::fs::read_to_string(dir.path().join("invocations"))?;
+        assert!(log.contains("--pane w1:p2 -- --model opus\n"), "{log}");
         Ok(())
     }
 
@@ -1022,6 +1169,7 @@ esac
         let dir = tempfile::tempdir()?;
         let herdr = fake_herdr(dir.path())?;
         std::fs::write(dir.path().join("state"), "blocked")?;
+        std::fs::write(dir.path().join("prompt-fails"), "agent-blocked")?;
         let worker = Arc::new(HerdrPaneWorker::new(options(dir.path(), &herdr, &[])));
         let output = Arc::new(Mutex::new(BoundedLog::new(100, 4000)));
         let (tx, _rx) = mpsc::unbounded_channel();
@@ -1049,6 +1197,7 @@ esac
             matches!(rejected, SteerOutcome::Rejected { .. }),
             "{rejected:?}"
         );
+        std::fs::remove_file(dir.path().join("prompt-fails"))?;
         std::fs::write(dir.path().join("state"), "working")?;
         let delivered = worker.steer("keep going").await?;
         assert_eq!(delivered, SteerOutcome::Delivered);
@@ -1139,5 +1288,22 @@ esac
         let text = log.tail(usize::MAX);
         assert_eq!(text.matches("one").count(), 1, "{text}");
         assert_eq!(text.matches("two").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn a_redrawn_footer_or_a_scrolled_window_does_not_log_the_whole_pane_again() {
+        let output = Mutex::new(BoundedLog::new(10_000, 10_000));
+        let mut previous = String::new();
+        append_snapshot(&output, &mut previous, "one\ntwo\n(1s)\n");
+        append_snapshot(&output, &mut previous, "one\ntwo\nthree\n(2s)\n");
+        append_snapshot(&output, &mut previous, "two\nthree\nfour\n(3s)\n");
+        let log = output
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let text = log.tail(usize::MAX);
+        for line in ["one", "two", "three", "four"] {
+            assert_eq!(text.matches(line).count(), 1, "{line}: {text}");
+        }
+        assert!(!text.contains("herdr pane output"), "{text}");
     }
 }

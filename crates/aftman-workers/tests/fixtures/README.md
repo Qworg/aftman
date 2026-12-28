@@ -44,3 +44,10 @@ Not recorded: a `pi` turn that fails *inside* the stream (an assistant message w
 `stopReason: "error"` and an `errorMessage`, seen live as a 429 usage-limit error), and a
 `claude --json-schema` verifier turn. The decoder test for a structured verdict derives its
 `structured_output` from the recorded `claude/print.jsonl` result event and says so.
+
+## herdr CLI responses
+
+`herdr/*.json`, recorded 2026-12-28 against herdr 0.9.5 in a separate headless session, driving
+`pi` and an untrusted-folder `claude`; stdout for the successes and stderr for the `error-*` files,
+replayed by the fake herdr in `src/herdr.rs`. Directory -> /home/user/project. Nothing else was
+edited. `agent read` prints plain text, not JSON, so it has no recording here.

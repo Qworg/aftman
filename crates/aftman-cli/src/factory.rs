@@ -418,7 +418,9 @@ impl CliFactory {
                     "claude" => WorkerKind::Claude,
                     other => {
                         return Err(config_error(format!(
-                            "with HERDR_ENV unset, --worker herdr:pane falls back to a                              subprocess backend, but `{other}` has none in aftman; set                              HERDR_ENV=1 to drive it in a herdr pane"
+                            "with HERDR_ENV unset, --worker herdr:pane falls back to a \
+                             subprocess backend, but `{other}` has none in aftman; set \
+                             HERDR_ENV=1 to drive it in a herdr pane"
                         )));
                     }
                 };
@@ -428,7 +430,7 @@ impl CliFactory {
         }
         let human_available = self.human_available || herdr_pane_kind.is_some();
         let mut options = backend_options(params, human_available)?;
-        if config.worker == WorkerKind::Claude {
+        if config.worker == WorkerKind::Claude || herdr_pane_kind.as_deref() == Some("claude") {
             options.allowed_tools = claude_allowed_tools(&worker_settings, &params.repo);
         }
         let mut launch = BTreeMap::new();
@@ -467,10 +469,11 @@ impl CliFactory {
             );
         }
         let worker: Arc<dyn Worker> = if let Some(kind) = &herdr_pane_kind {
-            Arc::new(HerdrPaneWorker::new(HerdrOptions::new(
-                kind.clone(),
-                herdr_context.clone(),
-            )))
+            let args = aftman_workers::backends::herdr_agent_args(kind, &options)
+                .map_err(|e| config_error(e.to_string()))?;
+            Arc::new(HerdrPaneWorker::new(
+                HerdrOptions::new(kind.clone(), herdr_context.clone()).with_agent_args(args),
+            ))
         } else {
             build_worker(&config, &options, &self.data_dir)?
         };
@@ -1304,6 +1307,10 @@ mod tests {
             launch_value(&prepared, "herdr_kind").as_deref(),
             Some("claude")
         );
+        // A posture that cannot be given to the agent is refused, not recorded.
+        p.kind = Some("codex".into());
+        p.permissions = Some("sandboxed".into());
+        assert_eq!(code(&factory2, &p).await, Some(ErrorCode::InvalidConfig));
 
         // A kind with no subprocess backend cannot fall back cleanly.
         let (dir3, factory3) = factory_with(FactoryInputs::empty(), Mode::Embedded);

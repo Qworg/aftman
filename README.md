@@ -164,7 +164,8 @@ Workers and permissions:
   aftman run --repo . --job "..." --worker herdr:pane --kind claude
   ```
 
-  Requires `HERDR_ENV=1` (and a herdr session); `interactive` permissions are allowed here. With
+  Requires `HERDR_ENV=1` (and a herdr session); `interactive` permissions are allowed here, and
+  are what a kind other than `claude`, `agy` or `pi` needs. With
   `HERDR_ENV` unset, **no herdr process is executed**: for `pi`/`agy`/`claude` aftman falls back to
   the ordinary subprocess backend and records why (`launch.herdr`); other kinds are refused.
   `blocked` becomes a `worker_blocked` escalation and resumes on answer. The pane id is recorded as

@@ -551,8 +551,9 @@ fn stop_stops_and_cleans_up_and_status_and_stop_never_start_a_daemon() {
 fn a_foreground_serve_prints_its_socket_and_stops_on_sigterm() {
     let sb = Sandbox::new();
     let mut serve = sb.spawn(&["serve"]);
-    sb.wait_for("the daemon to report listening", || {
-        serve.output().0.contains("listening").then_some(())
+    // The last line it prints at startup, so everything before it has been printed too.
+    sb.wait_for("the daemon to report its recovery", || {
+        serve.output().0.contains("recovery:").then_some(())
     });
     let (stdout, _) = serve.output();
     assert!(
@@ -1119,6 +1120,19 @@ api_key_env = "OPENROUTER_API_KEY"
         "{}",
         out.stdout
     );
+    assert!(!out.all().contains("super-secret-value"), "{}", out.all());
+
+    // A key under any name the configuration gives, exported rather than in `.env`.
+    let out = sb.run_with(&["doctor"], |command| {
+        command.env("OPENROUTER_API_KEY", "super-secret-value");
+    });
+    assert!(
+        out.stdout
+            .contains("openrouter (https://openrouter.ai/api, credential in environment)"),
+        "{}",
+        out.stdout
+    );
+    assert!(!out.stdout.contains("NOT CONFIGURED"), "{}", out.stdout);
     assert!(!out.all().contains("super-secret-value"), "{}", out.all());
 
     std::fs::write(config.join("config.toml"), "[jev]\nunknown = true\n").expect("config");

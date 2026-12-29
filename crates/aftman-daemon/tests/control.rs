@@ -180,6 +180,7 @@ impl DecisionModel for DialModel {
             answers,
             request_id: None,
             attempts: 1,
+            route: None,
         })
     }
 }
@@ -665,6 +666,22 @@ async fn escalation_timeout_ends_a_parked_run_as_needs_human() -> TestResult {
     let finished = fx.of_kind(EventKind::RunFinished);
     assert_eq!(finished.len(), 1);
     assert_eq!(finished[0].payload["status"], "needs_human");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_escalation_timeout_past_the_end_of_the_clock_never_expires() -> TestResult {
+    let mut options = Options::new(Mode::Working);
+    options.tweak = Box::new(|c| c.escalation_timeout = Some(Duration::from_secs(u64::MAX)));
+    let mut fx = launch(options).await?;
+    fx.worker_running().await;
+    until("a first assessment", || fx.model.calls() > 0).await;
+    fx.model.set(Mode::Escalate);
+    fx.needs_human(1).await?;
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    assert!(!fx.task.is_finished(), "still waiting");
+    fx.control.cancel("done").await?;
+    assert_eq!(fx.finish().await?.status, FactoryStatus::Cancelled);
     Ok(())
 }
 

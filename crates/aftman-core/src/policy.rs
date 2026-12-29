@@ -1109,6 +1109,7 @@ mod tests {
             events: Vec::new(),
             prior: None,
             counters: Counters::default(),
+            failed_evidence: Vec::new(),
             evidence: BTreeMap::new(),
             output: None,
             activity: None,
@@ -2350,6 +2351,61 @@ mod tests {
             "a completed verification stands in for tests_sufficient: {:?}",
             decision.selected
         );
+
+        // Not against failing tests, an evidence command that failed, or its own `fail`; a
+        // worker that ran passing tests is not held to more than one that ran none.
+        let measured = |status| {
+            let mut o = observation();
+            o.tests = vec![crate::observation::TestResult {
+                source: crate::observation::TestSource::Command {
+                    provider: "tests".into(),
+                },
+                passed: 1,
+                failed: 0,
+                errored: 0,
+                skipped: 0,
+                status,
+                raw: "a summary".into(),
+            }];
+            o
+        };
+        let mut command_failed = observation();
+        command_failed.failed_evidence = vec!["tests".into()];
+        let verdict = |verdict| {
+            let mut o = observation();
+            let activity = crate::activity::StreamActivity {
+                evidence_result: Some(crate::activity::EvidenceResult {
+                    verdict,
+                    evidence: vec!["ran it".into()],
+                    unevaluated: Vec::new(),
+                    confidence: 0.9,
+                }),
+                ..Default::default()
+            };
+            o.activity = Some(crate::observation::WorkerActivityExcerpt::from_activity(
+                &activity,
+            ));
+            o
+        };
+        for (o, finishes) in [
+            (measured(crate::observation::TestStatus::Passed), true),
+            (measured(crate::observation::TestStatus::Failed), false),
+            (command_failed, false),
+            (verdict(crate::activity::VerifierVerdict::Fail), false),
+            (verdict(crate::activity::VerifierVerdict::Pass), true),
+        ] {
+            let decision =
+                super::decide(&registry, &input(&o, &verified, &config, &base_checks), &[]);
+            assert_eq!(
+                matches!(decision.selected, Directive::Finish { .. }),
+                finishes,
+                "{:?} for {:?} {:?} {:?}",
+                decision.selected,
+                o.tests,
+                o.failed_evidence,
+                o.activity
+            );
+        }
 
         // Completion is not pass: a verifier whose report leaves the job not ready does
         // not finish, because ready_to_finish still has to hold.

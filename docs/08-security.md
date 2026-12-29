@@ -129,7 +129,8 @@ and warn; it is not built, and is refused as an unknown key today, so there is n
 
 Provider keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`) are never granted
 to a worker: an agent authenticates through its own login. They count as supervisor secrets
-(`is_supervisor_secret`), so `--pass-env` refuses them too. The design's
+(`is_supervisor_secret`), so `--pass-env` refuses them too. So does the run for any variable that
+`config.toml` names as a decision model's `api_key_env`, whatever it is called. The design's
 `[workers] inherit_provider_keys = ["ANTHROPIC_API_KEY"]` would opt in for a backend that needs an
 API key instead of a login, recording the names granted in `meta.json` and warning; it is not
 built, and is refused as an unknown key today.

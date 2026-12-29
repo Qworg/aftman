@@ -200,6 +200,7 @@ pub async fn doctor(
         "  herdr:pane available with --kind when HERDR_ENV=1 (falls back to the subprocess \
          backend otherwise)"
     )?;
+    worker_models(ctx)?;
     outln!()?;
     outln!("decision model")?;
 
@@ -316,8 +317,12 @@ pub async fn doctor(
                 None,
             );
             match engine.probe().await {
-                Ok(result) => {
+                Ok((result, route)) => {
                     outln!("  reachable   yes")?;
+                    for over in &route.passed_over {
+                        outln!("  passed over {} ({})", over.candidate, over.reason)?;
+                    }
+                    outln!("  candidate   {}", route.candidate)?;
                     outln!("  answered by {}", result.model)?;
                     outln!("  latency     {:?}", result.latency)?;
                     if let Some(p) = result.probability {
@@ -428,6 +433,39 @@ pub async fn doctor(
     }
     outln!("ready for a live run")?;
     Ok(exit::FINISHED)
+}
+
+/// The `[[workers.models]]` shortlist and whether each entry's agent is installed. The models
+/// themselves are not asked for: only starting an agent would tell, and that spends tokens.
+fn worker_models(ctx: &Ctx) -> Result<(), CliError> {
+    // A `[workers]` table that does not load is reported once, under `retries`.
+    let Ok(settings) = crate::factory::load_workers_from(ctx.inputs.config_file.as_deref()) else {
+        return Ok(());
+    };
+    if settings.models.is_empty() {
+        outln!("  auto       not configured (list models under [[workers.models]])")?;
+        return Ok(());
+    }
+    outln!("  auto       chooses from, in order:")?;
+    let environment = aftman_workers::worker_environment(&[]);
+    for entry in &settings.models {
+        outln!(
+            "    {:<8} {}{}{}",
+            entry.strength.as_str(),
+            entry.model,
+            entry
+                .effort
+                .as_ref()
+                .map(|effort| format!(" (effort {effort})"))
+                .unwrap_or_default(),
+            if entry.installed(&environment) {
+                ""
+            } else {
+                "  AGENT NOT INSTALLED"
+            }
+        )?;
+    }
+    Ok(())
 }
 
 /// What a retry does with the session of the worker it replaces, as a run would load it

@@ -39,7 +39,8 @@ pub use manager::{
 };
 pub use obs::{ObsCaps, ObservationBuilder, parse_test_summaries};
 pub use runtime::{
-    FactoryRuntime, RunOutcome, RuntimeDeps, RuntimeError, StartedRun, code_mission, verify_mission,
+    FactoryRuntime, RunOutcome, RuntimeDeps, RuntimeError, ShortlistedWorker, StartedRun,
+    code_mission, verify_mission,
 };
 pub use server::{ProtocolServer, ServerConfig};
 pub use sink::{EventSink, MultiSink, NullSink, VecSink};

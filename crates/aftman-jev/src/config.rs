@@ -75,11 +75,8 @@ pub struct JevSettings {
     /// refuses to start rather than pretending to supervise.
     pub api_key: Option<String>,
     pub base_url: String,
-    /// The primary model to request. May be an alias.
+    /// The model to request. May be an alias.
     pub model: String,
-    /// Ordered fallback models tried after `model` on credit/quota, auth, transport, rate
-    /// limit, or server failures. Empty when only one model is configured.
-    pub fallback_models: Vec<String>,
     pub timeout: Duration,
     pub retry: RetryPolicy,
     pub budget: Budget,
@@ -91,7 +88,6 @@ impl std::fmt::Debug for JevSettings {
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("base_url", &redact_url(&self.base_url))
             .field("model", &self.model)
-            .field("fallback_models", &self.fallback_models)
             .field("timeout", &self.timeout)
             .field("retry", &self.retry)
             .field("budget", &self.budget)
@@ -105,7 +101,6 @@ impl Default for JevSettings {
             api_key: None,
             base_url: DEFAULT_BASE_URL.to_owned(),
             model: DEFAULT_MODEL.to_owned(),
-            fallback_models: Vec::new(),
             timeout: Duration::from_secs(10),
             retry: RetryPolicy::default(),
             budget: Budget::default(),
@@ -120,23 +115,6 @@ pub const MAX_MODELS: usize = 16;
 pub const MAX_MODEL_CHARS: usize = 128;
 
 impl JevSettings {
-    /// The ordered model list: the primary followed by any fallbacks.
-    #[must_use]
-    pub fn model_chain(&self) -> Vec<String> {
-        std::iter::once(self.model.clone())
-            .chain(self.fallback_models.iter().cloned())
-            .collect()
-    }
-
-    /// A copy of these settings targeting one model, with no fallback list.
-    #[must_use]
-    pub fn with_model(&self, model: &str) -> Self {
-        let mut copy = self.clone();
-        copy.model = model.to_owned();
-        copy.fallback_models.clear();
-        copy
-    }
-
     /// The assessment endpoint.
     #[must_use]
     pub fn endpoint(&self) -> String {
@@ -262,9 +240,11 @@ fn budget_with_overrides(pair: Option<u64>, request: Option<u64>) -> Result<Budg
     Ok(budget)
 }
 
-/// Every environment variable provider resolution reads. The composition root takes a
-/// [`snapshot_env`] of exactly these, once, so the rest of the program never needs to
-/// know their names (hard rule 2) and tests can supply their own.
+/// Every environment variable provider resolution reads by a fixed name. The composition root
+/// takes a [`snapshot_env`] of exactly these, once, so the rest of the program never needs to
+/// know their names (hard rule 2) and tests can supply their own. A key named by `api_key_env`
+/// in `config.toml` is not here: that file is re-read on every run, so the root looks those up
+/// when they are asked for.
 pub const ENV_KEYS: &[&str] = &[
     "TYPESAFE_API_KEY",
     "TYPESAFE_BASE_URL",
@@ -457,18 +437,26 @@ impl ModelPoolSettings {
             api_key: system.api_key,
             base_url: system.base_url,
             model: candidate.model.clone(),
-            fallback_models: Vec::new(),
             timeout: self.timeout,
             retry: self.retry,
             budget: self.budget,
         }
     }
 
-    /// The primary candidate's settings (for callers that only need endpoint/timeout/budget
-    /// or the legacy single-system view).
+    /// The candidate asked first: the first that can be called here, or the first configured
+    /// when none can.
+    fn first_choice(&self) -> Option<&ModelRef> {
+        self.available_candidates()
+            .first()
+            .copied()
+            .or_else(|| self.candidates.first())
+    }
+
+    /// The settings of the candidate asked first (for callers that only need
+    /// endpoint/timeout/budget or the single-system view).
     #[must_use]
     pub fn primary_settings(&self) -> JevSettings {
-        self.candidates.first().map_or_else(
+        self.first_choice().map_or_else(
             || JevSettings {
                 timeout: self.timeout,
                 retry: self.retry,
@@ -479,11 +467,11 @@ impl ModelPoolSettings {
         )
     }
 
-    /// A redacted description for `status`/`doctor`: the primary system/model/endpoint and
+    /// A redacted description for `status`/`doctor`: the system/model/endpoint asked first and
     /// whether any candidate is callable.
     #[must_use]
     pub fn view(&self) -> SettingsView {
-        let primary = self.candidates.first();
+        let primary = self.first_choice();
         let system = primary.and_then(|c| self.systems.get(&c.system));
         let configured = self.is_configured();
         let credential = if !configured {
@@ -566,11 +554,23 @@ pub fn describe(
 
 /// [`resolve`] with an explicit environment, so a test or a composition root can say
 /// exactly what the environment is.
+///
+/// One model: the first of `AFTMAN_JEV_MODELS`, when that is set. The rest of the list only
+/// means something to a pool ([`resolve_pool_with`]).
 pub fn resolve_with(
     env: &dyn Fn(&str) -> Option<String>,
     file: Option<&BTreeMap<String, String>>,
 ) -> Result<JevSettings, SettingsError> {
+    resolve_legacy(env, file).map(|(settings, _)| settings)
+}
+
+/// The single-system environment configuration, and the models to try after its first.
+fn resolve_legacy(
+    env: &dyn Fn(&str) -> Option<String>,
+    file: Option<&BTreeMap<String, String>>,
+) -> Result<(JevSettings, Vec<String>), SettingsError> {
     let mut settings = JevSettings::default();
+    let mut fallbacks = Vec::new();
 
     let lookup = |key: &str| -> Option<String> {
         env(key).filter(|v| !v.trim().is_empty()).or_else(|| {
@@ -618,12 +618,11 @@ pub fn resolve_with(
             )));
         }
         settings.model = models.remove(0);
-        settings.fallback_models = models;
+        fallbacks = models;
     } else if let Some(model) =
         lookup("TYPESAFE_DEFAULT_MODEL").or_else(|| lookup("AFTMAN_JEV_MODEL"))
     {
         settings.model = model;
-        settings.fallback_models.clear();
     }
 
     if let Some(raw) = lookup("AFTMAN_JEV_TIMEOUT_SECONDS") {
@@ -662,7 +661,27 @@ pub fn resolve_with(
         .transpose()?;
     settings.budget = budget_with_overrides(pair, request)?;
 
-    Ok(settings)
+    Ok((settings, fallbacks))
+}
+
+/// Every variable `config.toml` names as holding a provider key (`api_key_env`).
+///
+/// Read leniently and apart from [`resolve_pool_with`], because its caller asks which names
+/// are supervisor secrets: a mistake elsewhere in `[jev]` must not make the answer "none".
+#[must_use]
+pub fn credential_env_names(config_toml: Option<&str>) -> Vec<String> {
+    let Some(table) = config_toml.and_then(|text| toml::from_str::<toml::Table>(text).ok()) else {
+        return Vec::new();
+    };
+    table
+        .get("jev")
+        .and_then(|jev| jev.get("systems"))
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flatten()
+        .filter_map(|(_, system)| system.get("api_key_env")?.as_str())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The `[jev]` table of `config.toml` (only the fields this release reads; the outer file
@@ -702,7 +721,7 @@ pub fn resolve_pool_with(
     file: Option<&BTreeMap<String, String>>,
     config_toml: Option<&str>,
 ) -> Result<ModelPoolSettings, SettingsError> {
-    let legacy = resolve_with(env, file)?;
+    let (legacy, fallbacks) = resolve_legacy(env, file)?;
     let configured_table = match config_toml {
         Some(source) => {
             let parsed: JevConfigFile = toml::from_str(source)
@@ -726,9 +745,8 @@ pub fn resolve_pool_with(
                 api_key_env: None,
             },
         );
-        let candidates = legacy
-            .model_chain()
-            .into_iter()
+        let candidates = std::iter::once(legacy.model.clone())
+            .chain(fallbacks)
             .map(|model| ModelRef {
                 system: "default".to_owned(),
                 model,
@@ -1149,13 +1167,16 @@ JUNK LINE
                 "ignored-primary".to_owned(),
             ),
         ]);
-        let settings = resolve_with(&|_| None, Some(&file))?;
-        assert_eq!(settings.model, "jev-strong");
-        assert_eq!(settings.fallback_models, vec!["jev-latest"]);
-        assert_eq!(settings.model_chain(), vec!["jev-strong", "jev-latest"]);
-        let one = settings.with_model("jev-latest");
-        assert_eq!(one.model, "jev-latest");
-        assert!(one.fallback_models.is_empty());
+        let labels = |file: &BTreeMap<String, String>| {
+            resolve_pool_with(&|_| None, Some(file), None).map(|pool| {
+                pool.candidates
+                    .iter()
+                    .map(ModelRef::label)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(labels(&file)?, ["default/jev-strong", "default/jev-latest"]);
+        assert_eq!(resolve_with(&|_| None, Some(&file))?.model, "jev-strong");
 
         let too_many = (0..=super::MAX_MODELS)
             .map(|n| format!("model-{n}"))
@@ -1173,9 +1194,7 @@ JUNK LINE
         }
         // Without the list the legacy single-model variable still decides.
         let file = BTreeMap::from([("AFTMAN_JEV_MODEL".to_owned(), "legacy".to_owned())]);
-        let settings = resolve_with(&|_| None, Some(&file))?;
-        assert_eq!(settings.model, "legacy");
-        assert!(settings.fallback_models.is_empty());
+        assert_eq!(labels(&file)?, ["default/legacy"]);
         Ok(())
     }
 
@@ -1298,6 +1317,42 @@ api_key_env = "LOCAL_JEV_KEY"
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn the_pool_is_described_by_the_candidate_it_asks_first() -> Result<(), SettingsError> {
+        let config = r#"
+[jev]
+candidates = ["one/a", "two/b"]
+[jev.systems.one]
+base_url = "https://one.example"
+api_key_env = "ONE_KEY"
+[jev.systems.two]
+base_url = "https://two.example"
+api_key_env = "TWO_KEY"
+"#;
+        let env = |key: &str| (key == "TWO_KEY").then(|| "k".to_owned());
+        let pool = resolve_pool_with(&env, None, Some(config))?;
+        let view = pool.view();
+        assert_eq!(view.credential, CredentialSource::Environment);
+        assert_eq!(
+            (view.model.as_str(), view.base_url.as_str()),
+            ("b", "https://two.example")
+        );
+        assert_eq!(pool.primary_settings().model, "b");
+        // With nothing callable, the first configured is what is missing its key.
+        let view = resolve_pool_with(&|_| None, None, Some(config))?.view();
+        assert!(!view.configured);
+        assert_eq!(view.model, "a");
+        Ok(())
+    }
+
+    #[test]
+    fn credential_names_survive_a_mistake_elsewhere_in_the_table() {
+        let config = "[jev]\nunknown = 1\n[jev.systems.one]\napi_key_env = \"MY_KEY\"\n";
+        assert!(resolve_pool_with(&|_| None, None, Some(config)).is_err());
+        assert_eq!(super::credential_env_names(Some(config)), ["MY_KEY"]);
+        assert!(super::credential_env_names(None).is_empty());
     }
 
     #[test]

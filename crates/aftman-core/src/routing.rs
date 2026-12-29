@@ -22,7 +22,8 @@ use serde::{Deserialize, Serialize};
 use crate::definitions::DefinitionSet;
 use crate::error::ModelError;
 use crate::ids::{CheckKey, ResponsibilityId};
-use crate::model::{AskContext, Budget, DecisionModel, Question};
+use crate::model::{AskContext, Budget, DecisionModel, ModelRoute, Question};
+use crate::shortlist::{demanding_key, demanding_question};
 
 /// The suffix that turns a responsibility id into its routing question key.
 pub const ROUTING_SUFFIX: &str = "routing";
@@ -55,6 +56,13 @@ pub struct RoutingOutcome {
     /// so "why didn't the documentation check run?" has an answer.
     pub decisions: Vec<RoutingDecision>,
     pub model: Option<String>,
+    /// Which configured model answered, and why it was that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<ModelRoute>,
+    /// How probable it is that the job is demanding, when that was asked and answered
+    /// ([`crate::shortlist`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demanding: Option<f32>,
     /// True when the model could not be asked. The globals still run.
     pub degraded: bool,
 }
@@ -71,6 +79,8 @@ impl RoutingOutcome {
                 .collect(),
             decisions: Vec::new(),
             model: None,
+            route: None,
+            demanding: None,
             degraded: false,
         }
     }
@@ -161,6 +171,10 @@ pub fn resolve(
         activated,
         decisions,
         model,
+        route: None,
+        demanding: answers
+            .and_then(|answers| answers.get(&demanding_key()))
+            .and_then(crate::assessment::AnswerValue::as_noul),
         degraded,
     }
 }
@@ -169,16 +183,23 @@ pub fn resolve(
 ///
 /// A model failure is not fatal: the globals still run and the degradation is recorded,
 /// because a run with partial supervision is better than no run — provided it says so.
+///
+/// With `ask_demanding`, the same request also asks how demanding the job is, for a run that
+/// has coding models of more than one strength to choose from.
 pub async fn route(
     model: &dyn DecisionModel,
     context: &AskContext,
     definitions: &DefinitionSet,
     job_prompt: &str,
+    ask_demanding: bool,
     budget: &Budget,
 ) -> RoutingOutcome {
-    let questions = routing_questions(definitions);
+    let mut questions = routing_questions(definitions);
+    if ask_demanding {
+        questions.insert(demanding_key(), demanding_question());
+    }
     if questions.is_empty() {
-        // Nothing conditional: no reason to spend a call.
+        // Nothing to ask: no reason to spend a call.
         return RoutingOutcome::globals_only(definitions);
     }
 
@@ -186,12 +207,15 @@ pub async fn route(
         .ask(context, &routing_state(job_prompt), &questions, budget)
         .await
     {
-        Ok(answers) => resolve(
-            definitions,
-            Some(&answers.answers),
-            Some(answers.model),
-            false,
-        ),
+        Ok(answers) => RoutingOutcome {
+            route: answers.route,
+            ..resolve(
+                definitions,
+                Some(&answers.answers),
+                Some(answers.model),
+                false,
+            )
+        },
         Err(error) => {
             tracing::warn!(
                 code = error.code(),
@@ -221,6 +245,7 @@ mod tests {
     use crate::error::ModelError;
     use crate::ids::{CheckKey, ResponsibilityId};
     use crate::model::{AskContext, Budget, Purpose};
+    use crate::shortlist::demanding_key;
     use crate::testing::ScriptedModel;
     use std::collections::BTreeMap;
 
@@ -399,6 +424,7 @@ mod tests {
             &AskContext::new(Purpose::Routing),
             &set,
             "Add retries.",
+            false,
             &Budget::default(),
         )
         .await;
@@ -423,6 +449,7 @@ mod tests {
             &AskContext::new(Purpose::Routing),
             &set,
             "Document the new retry behaviour in the README.",
+            false,
             &Budget::default(),
         )
         .await;
@@ -462,12 +489,28 @@ mod tests {
             &AskContext::new(Purpose::Routing),
             &set_without,
             "job",
+            false,
             &Budget::default(),
         )
         .await;
         assert_eq!(questions.len(), 1, "the full set does have one conditional");
         assert_eq!(model.call_count(), 0, "nothing to route, nothing to spend");
         assert_eq!(outcome.activated_count(), 5);
+
+        // Unless the run has models of several strengths, when that is the one question.
+        let model = ScriptedModel::new("m").with(demanding_key().as_str(), 0.2);
+        let outcome = route(
+            &model,
+            &AskContext::new(Purpose::Routing),
+            &set_without,
+            "job",
+            true,
+            &Budget::default(),
+        )
+        .await;
+        assert_eq!(model.call_count(), 1);
+        assert_eq!(outcome.demanding, Some(0.2));
+        assert!(outcome.decisions.is_empty());
         Ok(())
     }
 

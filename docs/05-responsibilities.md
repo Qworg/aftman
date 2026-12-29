@@ -446,6 +446,10 @@ Before the first worker starts:
 4. the decision is persisted as `JOB_ROUTED` with each probability and threshold, so "why didn't
    the documentation check run?" is answerable.
 
+A `--worker auto` run with models of several strengths asks one more question in the same request,
+how demanding the job is, and policy picks the coding model from the operator's list by the answer
+([04-workers.md §14](04-workers.md)).
+
 Routing chooses *which checks participate*. It never chooses the directive. A routing failure
 (model error) activates only the global responsibilities and records the degradation.
 
@@ -484,7 +488,7 @@ Applied before any priority comparison. They cannot be overridden by a score:
 ready_to_finish        >= 0.75  and  permitted
 requirements_satisfied >= 0.75  and  permitted
 ( tests_sufficient >= 0.75 and permitted
-  or ( verification_completed and no observed test failure ) )
+  or ( verification_completed and no evidence of failure ) )
 and ( verification_completed  or  ( needs_verification < 0.65  and  permitted ) )
 and no worker is active
 ```
@@ -499,13 +503,14 @@ above are scored over it. A verifier that reports FAIL satisfies this disjunct a
 `ready_to_finish`, shown the failure, carries it, and the run does not finish
 (`a_failing_verdict_does_not_finish_through_the_verification_disjunct`).
 
-A completed verifier also **stands in for `tests_sufficient`** when no observed test summary
-reports a failure, error or mixture, and when a decision-refreshed `tests_sufficient` did not
-come from a command that exited nonzero: a repository with no tests keeps `tests_sufficient` low
-however often a worker repeats the work, and the verifier has checked what the repository's own
-tests (if any) cannot. A failing test run still blocks the stand-in — the test command's failure
-is not overridden by a verifier — and `ready_to_finish`, shown a failing verifier report, still
-carries the verdict. A verifier that failed,
+A completed verifier also **stands in for `tests_sufficient`** in a repository with no tests, where
+that check stays low however often a worker repeats the work. It does not stand in when an observed
+test summary reports a failure, error or mixture, nor when an evidence command failed or could not
+start
+(`Observation::failed_evidence`), nor when `tests_sufficient` was refreshed from a command that
+exited nonzero, nor when the verifier's own structured verdict is `fail`. A verifier that returned
+no structured verdict (`pi`, `agy`) said neither, and `ready_to_finish`, shown its report, carries
+it. A verifier that failed,
 timed out, was stopped, or said nothing — no output, or only whitespace — has not completed, and
 nor has one that modified the repository, or whose tree could not be compared before and after
 ([04-workers.md §6](04-workers.md)): its report is about a tree it made. A

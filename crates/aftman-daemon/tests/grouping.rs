@@ -159,6 +159,7 @@ impl DecisionModel for ProbeModel {
             answers,
             request_id: None,
             attempts: 1,
+            route: None,
         })
     }
 }

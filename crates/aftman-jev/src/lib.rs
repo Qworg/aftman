@@ -37,9 +37,9 @@ pub use budget::{BudgetFit, fit};
 pub use client::{ProbeResult, SystemOneClient};
 pub use config::{
     CredentialSource, ENV_KEYS, JevSettings, MAX_MODELS, MAX_SYSTEMS, ModelPoolSettings, ModelRef,
-    SettingsError, SettingsView, SystemSettings, default_env_file, default_env_file_with, describe,
-    load_env_file, parse_env_file, redact_url, resolve, resolve_pool_with, resolve_with,
-    setup_hint, snapshot_env,
+    SettingsError, SettingsView, SystemSettings, credential_env_names, default_env_file,
+    default_env_file_with, describe, load_env_file, parse_env_file, redact_url, resolve,
+    resolve_pool_with, resolve_with, setup_hint, snapshot_env,
 };
 pub use engine::{SystemModelListing, SystemOneEngine};
 pub use retry::{RetryAfter, RetryPolicy, retry_after};

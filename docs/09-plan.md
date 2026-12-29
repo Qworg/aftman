@@ -786,7 +786,6 @@ gate mean something; the schedule is what stops the snapshot going quietly stale
 | Attached-session supervision (native hooks for an agent aftman did not start) | A second runtime with a different state model. Valuable, but not needed for the standalone/herdr/web story and it doubles the surface area. |
 | Extension marketplace / remote plugin loading | A remote code-loading path inside the daemon conflicts with §4 of the security doc. Local definition files already cover the customization need. |
 | herdr Level 3 (a herdr integration entry / sidebar plugin) | Depends on herdr internals and adds a maintenance coupling. Levels 0–2 already cover standalone, herdr, and web. |
-| Automatic model routing across providers | Provider selection is one base URL by design. Auto-failover between *billing accounts* is a finance decision, not an architecture one. |
 | A learned ensemble weighting | Requires a labeled dataset and a joint error model. Doc 06 rejects it for cause. |
 | Windows support | Process groups, Unix sockets, and signal semantics all need a second implementation. Linux/macOS only in v1. |
 | Non-git repositories | Git evidence is the observation's backbone. A fallback provider is possible but the checks would need rewriting. |

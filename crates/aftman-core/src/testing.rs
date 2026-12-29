@@ -175,6 +175,7 @@ impl DecisionModel for ScriptedModel {
             answers,
             request_id: Some("scripted".into()),
             attempts: 1,
+            route: None,
         })
     }
 
@@ -310,6 +311,11 @@ impl DecisionModel for SimulatedModel {
             answers.entry(key).or_insert(AnswerValue::Noul(value));
         };
 
+        // Asked when a run has worker models of several strengths: a middling job.
+        let demanding = crate::shortlist::demanding_key();
+        if questions.contains_key(&demanding) {
+            fill(demanding, 0.50);
+        }
         // `meaningful_progress` is a plausible inverse of stuckness.
         let progress_key = CheckKey::from("core.worker-health__meaningful_progress");
         if questions.contains_key(&progress_key) {
@@ -369,6 +375,7 @@ impl DecisionModel for SimulatedModel {
             answers,
             request_id: Some("simulated".into()),
             attempts: 1,
+            route: None,
         })
     }
 
